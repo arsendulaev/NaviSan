@@ -173,9 +173,22 @@ class AlbumSession:
     n_tracks: int = 0
     candidates: list[CoverCandidate] = field(default_factory=list)
     chosen_cover: CoverCandidate | None = None
+    custom_cover_path: Path | None = None
     picker_message_id: int | None = None # ID сообщения со слайдшоу
     is_recover: bool = False            # True для смены обложки в Library через /cover
     page: int = 0
+
+
+def _musichoarders_url(artist: str, album: str) -> str:
+    """Формирует прямую ссылку для ручного поиска обложки на covers.musichoarders.xyz."""
+    from urllib.parse import quote
+    params = []
+    if artist:
+        params.append(f"artist={quote(artist)}")
+    if album:
+        params.append(f"album={quote(album)}")
+    params.append("sources=spotify,deezer,tidal,amazonmusic,applemusic,yandex")
+    return f"https://covers.musichoarders.xyz/?{'&'.join(params)}"
 
 
 # Один активный сеанс на пользователя
@@ -249,6 +262,10 @@ async def _send_native_slideshow(
             )
         ])
 
+    keyboard.append([
+        InlineKeyboardButton("🌐 Открыть в MusicHoarders", url=_musichoarders_url(session.artist, session.album))
+    ])
+
     skip_text = "⏭️ Оставить текущую" if session.is_recover else "⏭️ Без обложки"
     keyboard.append([
         InlineKeyboardButton(skip_text, callback_data="cover:skip"),
@@ -257,9 +274,9 @@ async def _send_native_slideshow(
 
     page_info = f" (варианты {current_page + 1}/{total_pages})" if total_pages > 1 else ""
     header_text = (
-        f"🖼️ Смена обложки: {session.artist} — {session.album}{page_info}"
+        f"🖼️ Смена обложки: {session.artist} — {session.album}{page_info}\n💬 Или пришлите фото / ссылку на обложку в чат."
         if session.is_recover
-        else f"📥 Новый релиз: {session.artist} — {session.album} ({session.n_tracks} треков){page_info}"
+        else f"📥 Новый релиз: {session.artist} — {session.album} ({session.n_tracks} треков){page_info}\n💬 Или пришлите фото / ссылку на обложку в чат."
     )
 
     payload = {
@@ -414,12 +431,16 @@ async def _on_new_release(folder: Path, app: Application, is_recover: bool = Fal
 
     # Если обложек не найдено или произошла ошибка
     keyboard = [
+        [InlineKeyboardButton("🌐 Открыть в MusicHoarders", url=_musichoarders_url(artist, album))],
         [InlineKeyboardButton("⏭️ Продолжить без обложки", callback_data="cover:skip")],
         [InlineKeyboardButton("❌ Отмена", callback_data="cover:cancel")],
     ]
     no_covers_msg = await app.bot.send_message(
         chat_id=OWNER_ID,
-        text=f"😕 Обложки для *{artist} — {album}* не найдены на стримингах.",
+        text=(
+            f"😕 Обложки для *{escape_tg_md(artist)} — {escape_tg_md(album)}* не найдены на стримингах.\n\n"
+            "💬 Можешь найти обложку через кнопку ниже и прислать её фото, файл или прямую ссылку в чат."
+        ),
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -681,8 +702,17 @@ def _run_full_pipeline(session: AlbumSession) -> tuple[list[str], Path]:
     staging_folder = copy_to_staging(session.folder, STAGING)
     session.staging_folder = staging_folder
 
-    # 2. Скачиваем обложку (если выбрана)
-    if session.chosen_cover:
+    # 2. Скачиваем обложку (если выбрана) или копируем загруженную вручную
+    if session.custom_cover_path and session.custom_cover_path.exists():
+        import shutil
+        dest_cover = staging_folder / "cover.jpg"
+        shutil.copy2(session.custom_cover_path, dest_cover)
+        try:
+            session.custom_cover_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        report.append("🖼️ Обложка: добавлена вручную")
+    elif session.chosen_cover:
         cover_line = apply_cover(staging_folder, session.chosen_cover)
         report.append(cover_line)
 
@@ -698,7 +728,7 @@ def _run_full_pipeline(session: AlbumSession) -> tuple[list[str], Path]:
     library_folder, merge_info = move_to_library(
         staging_folder,
         LIBRARY,
-        has_chosen_cover=(session.chosen_cover is not None),
+        has_chosen_cover=(session.chosen_cover is not None or session.custom_cover_path is not None),
     )
     if merge_info.get("merged"):
         added_count = len(merge_info.get("added_tracks", []))
@@ -2928,6 +2958,108 @@ async def on_owner_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
     except Exception:
         pass
 
+    # 0. Ручной выбор обложки (URL или фото/документ при активном COVER_PENDING)
+    session = _sessions.get(OWNER_ID)
+    if session and session.state == SessionState.COVER_PENDING:
+        manual_url = None
+        manual_file_id = None
+        if update.message.photo:
+            manual_file_id = update.message.photo[-1].file_id
+        elif update.message.document:
+            doc = update.message.document
+            mime = (doc.mime_type or "").lower()
+            fname = (doc.file_name or "").lower()
+            if mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                manual_file_id = doc.file_id
+        elif update.message.text and update.message.text.strip().startswith(("http://", "https://")):
+            manual_url = update.message.text.strip().split()[0]
+
+        if manual_url or manual_file_id:
+            if session.picker_message_id:
+                try:
+                    await ctx.bot.delete_message(chat_id=OWNER_ID, message_id=session.picker_message_id)
+                except Exception:
+                    pass
+
+            if manual_file_id:
+                STAGING.mkdir(parents=True, exist_ok=True)
+                tmp_cover = STAGING / f".manual_cover_{int(time.time())}.jpg"
+                try:
+                    tg_file = await ctx.bot.get_file(manual_file_id)
+                    await tg_file.download_to_drive(custom_path=str(tmp_cover))
+                except Exception as e:
+                    err_m = await ctx.bot.send_message(chat_id=OWNER_ID, text=f"❌ Не удалось скачать обложку: `{e}`", parse_mode="Markdown")
+                    delete_later(ctx.bot, OWNER_ID, err_m.message_id, delay=5.0)
+                    return
+
+                session.state = SessionState.PROCESSING
+                if session.is_recover:
+                    import shutil
+                    from pipeline import ensure_open_permissions
+                    dest_cover = session.folder / "cover.jpg"
+                    shutil.copy2(tmp_cover, dest_cover)
+                    tmp_cover.unlink(missing_ok=True)
+                    ensure_open_permissions(session.folder)
+                    session.state = SessionState.DONE
+                    done_m = await ctx.bot.send_message(
+                        chat_id=OWNER_ID,
+                        text=f"✅ *Обложка обновлена вручную!*\n🎵 {escape_tg_md(session.artist)} — {escape_tg_md(session.album)}",
+                        parse_mode="Markdown",
+                    )
+                    delete_later(ctx.bot, OWNER_ID, done_m.message_id, delay=5.0)
+                    return
+
+                session.custom_cover_path = tmp_cover
+                status_msg = await ctx.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text="⏳ Обложка получена вручную\n⚙️ Обрабатываю релиз…",
+                )
+                await _execute_pipeline_and_report(status_msg, ctx, session)
+                return
+
+            if manual_url:
+                chosen = CoverCandidate(
+                    small_url=manual_url,
+                    big_url=manual_url,
+                    source="manual",
+                    title=session.album,
+                    artist=session.artist,
+                )
+                session.chosen_cover = chosen
+                session.state = SessionState.PROCESSING
+                if session.is_recover:
+                    status_msg = await ctx.bot.send_message(
+                        chat_id=OWNER_ID,
+                        text="⏳ Скачиваю обложку по ссылке…",
+                    )
+                    loop = asyncio.get_running_loop()
+                    try:
+                        res = await loop.run_in_executor(
+                            None, lambda: update_album_cover(session.folder, chosen)
+                        )
+                    except Exception as e:
+                        session.state = SessionState.DONE
+                        await _safe_edit_by_id(ctx.bot, OWNER_ID, status_msg.message_id, f"❌ Ошибка скачивания обложки: `{escape_tg_md(str(e))}`")
+                        delete_later(ctx.bot, OWNER_ID, status_msg.message_id, delay=6.0)
+                        return
+                    session.state = SessionState.DONE
+                    final_text = (
+                        f"✅ *Обложка успешно обновлена!*\n\n"
+                        f"🎵 {escape_tg_md(session.artist)} — {escape_tg_md(session.album)}\n"
+                        f"📂 `{escape_tg_md(session.folder.name)}`\n"
+                        f"{res}"
+                    )
+                    await _safe_edit_by_id(ctx.bot, OWNER_ID, status_msg.message_id, final_text)
+                    delete_later(ctx.bot, OWNER_ID, status_msg.message_id, delay=5.0)
+                    return
+
+                status_msg = await ctx.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text="⏳ Скачиваю обложку по ссылке\n⚙️ Обрабатываю релиз…",
+                )
+                await _execute_pipeline_and_report(status_msg, ctx, session)
+                return
+
     # 1. Режим настройки артистов
     artist_key = f"artist_action_{OWNER_ID}"
     if artist_key in ctx.bot_data:
@@ -3584,8 +3716,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_settings_callback, pattern=r"^settings:"))
     app.add_handler(CallbackQueryHandler(on_update_callback, pattern=r"^update:"))
 
-    # Сообщения владельца (текст или документы .lrc для ручного ввода текста песни или имени артиста)
-    app.add_handler(MessageHandler((filters.TEXT | filters.Document.ALL) & ~filters.COMMAND, on_owner_message))
+    # Сообщения владельца (текст, фото или документы .lrc/изображения)
+    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, on_owner_message))
 
     app.add_error_handler(global_error_handler)
 
