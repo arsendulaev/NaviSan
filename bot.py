@@ -295,7 +295,10 @@ async def _send_native_slideshow(
         },
         "reply_markup": {
             "inline_keyboard": [
-                [{"text": b.text, "callback_data": b.callback_data} for b in row]
+                [
+                    {"text": b.text, "url": b.url} if b.url else {"text": b.text, "callback_data": b.callback_data}
+                    for b in row
+                ]
                 for row in keyboard
             ]
         },
