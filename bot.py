@@ -1242,6 +1242,45 @@ async def _safe_edit_message(target, text: str, reply_markup=None, parse_mode: s
         log.warning("TelegramError при редактировании сообщения: %s", e)
 
 
+async def _safe_edit_by_id(
+    bot,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup=None,
+    parse_mode: str | None = "Markdown",
+) -> None:
+    """Безопасно редактирует сообщение по chat_id/message_id с fallback без разметки."""
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+        )
+    except BadRequest as e:
+        err_msg = str(e)
+        if "Message is not modified" in err_msg:
+            pass
+        elif "Can't parse entities" in err_msg and parse_mode is not None:
+            log.warning("Ошибка парсинга Markdown в Telegram (%s), повторяем без разметки", e)
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    parse_mode=None,
+                    reply_markup=reply_markup,
+                )
+            except Exception as e2:
+                log.warning("Ошибка fallback-редактирования без разметки: %s", e2)
+        else:
+            log.warning("BadRequest при редактировании сообщения: %s", e)
+    except Exception as e:
+        log.warning("Ошибка при редактировании сообщения: %s", e)
+
+
 async def _safe_answer_query(query, text: str | None = None, show_alert: bool = False) -> None:
     """Безопасно отвечает на callback_query, игнорируя истекший таймаут и сетевые сбои."""
     if not query:
@@ -1592,7 +1631,7 @@ def _render_album_artists_all_prompt(
         f"💿 *{album_display}*",
         f"📂 Папка: `{album_dir.name}`",
         f"🏷️ Текущий ALBUMARTIST: `{current_aa}`\n",
-        "Отправь верное имя исполнителя (или нескольких через запятую/точку с запятой) сообщением в чат.\n",
+        "Отправь верное имя исполнителя (или нескольких через `;` или с новой строки) сообщением в чат.\n",
         "_Имя будет записано во все треки альбома, в тег ALBUMARTIST и обновит имя папки релиза._\n",
         "Для отмены нажми кнопку ниже или отправь /cancel.",
     ]
@@ -1658,7 +1697,7 @@ def _render_album_artist_custom_prompt(
         f"💿 *{album_display}*",
         f"📂 Папка: `{album_dir.name}`",
         f"🏷️ Текущий ALBUMARTIST: `{current_aa}`\n",
-        f"Отправь новое значение ALBUMARTIST (или нескольких через запятую/точку с запятой) ответным сообщением в чат{example_hint}.\n",
+        f"Отправь новое значение ALBUMARTIST (или нескольких через `;` или с новой строки) ответным сообщением в чат{example_hint}.\n",
         "_Для отмены нажми кнопку ниже или отправь /cancel._",
     ]
     back_row = [InlineKeyboardButton("⬅️ Назад к вариантам", callback_data="artist:editaa")]
@@ -1983,7 +2022,7 @@ async def on_artist_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         prompt = (
             f"➕ *Добавление артиста к треку:*\n🎵 *{title}*\n"
             f"👤 Текущие артисты: `{current}`\n\n"
-            f"Отправь имя артиста (или нескольких через запятую/точку с запятой) ответным сообщением{other_hint}.\n"
+            f"Отправь имя артиста (или нескольких через `;` или с новой строки) ответным сообщением{other_hint}.\n"
             f"Для отмены отправь команду /cancel."
         )
         prompt_msg = await ctx.bot.send_message(chat_id=OWNER_ID, text=prompt, parse_mode="Markdown")
@@ -2035,7 +2074,7 @@ async def on_artist_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         prompt = (
             f"✍️ *Ручной ввод артистов трека:*\n🎵 *{title}*\n"
             f"👤 Текущие артисты: `{current}`\n\n"
-            f"Отправь верное имя исполнителя (или нескольких через запятую/точку с запятой) ответным сообщением.\n"
+            f"Отправь верное имя исполнителя (или нескольких через `;` или с новой строки) ответным сообщением.\n"
             f"Оно полностью заменит текущий список артистов этого трека.\n"
             f"Для отмены отправь команду /cancel."
         )
@@ -2917,20 +2956,13 @@ async def on_owner_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
                 from_report = bool(ctx.bot_data.get("artist_from_report"))
                 text, keyboard, other = _render_track_artist_card(track_path, track_idx, from_report=from_report)
                 ctx.bot_data["artist_track_others"] = other
-                try:
-                    await ctx.bot.edit_message_text(
-                        chat_id=OWNER_ID,
-                        message_id=card_id,
-                        text=text,
-                        parse_mode="Markdown",
-                        reply_markup=InlineKeyboardMarkup(keyboard),
-                    )
-                except Exception:
-                    pass
+                await _safe_edit_by_id(
+                    ctx.bot, OWNER_ID, card_id, text, reply_markup=InlineKeyboardMarkup(keyboard)
+                )
 
             conf = await ctx.bot.send_message(
                 chat_id=OWNER_ID,
-                text=f"✅ Артист `{user_text}` добавлен в трек!",
+                text=f"✅ Артист `{escape_tg_md(user_text)}` добавлен в трек!",
                 parse_mode="Markdown",
             )
             delete_later(ctx.bot, OWNER_ID, conf.message_id, delay=3.0)
@@ -2946,20 +2978,13 @@ async def on_owner_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
                 from_report = bool(ctx.bot_data.get("artist_from_report"))
                 text, keyboard, other = _render_track_artist_card(track_path, track_idx, from_report=from_report)
                 ctx.bot_data["artist_track_others"] = other
-                try:
-                    await ctx.bot.edit_message_text(
-                        chat_id=OWNER_ID,
-                        message_id=card_id,
-                        text=text,
-                        parse_mode="Markdown",
-                        reply_markup=InlineKeyboardMarkup(keyboard),
-                    )
-                except Exception:
-                    pass
+                await _safe_edit_by_id(
+                    ctx.bot, OWNER_ID, card_id, text, reply_markup=InlineKeyboardMarkup(keyboard)
+                )
 
             conf = await ctx.bot.send_message(
                 chat_id=OWNER_ID,
-                text=f"✅ Артисты трека заменены на: `{user_text}`",
+                text=f"✅ Артисты трека заменены на: `{escape_tg_md(user_text)}`",
                 parse_mode="Markdown",
             )
             delete_later(ctx.bot, OWNER_ID, conf.message_id, delay=3.0)
@@ -2974,20 +2999,13 @@ async def on_owner_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
             if card_id:
                 from_report = bool(ctx.bot_data.get("artist_from_report"))
                 text, keyboard = _render_album_artists_view(new_folder, from_report=from_report)
-                try:
-                    await ctx.bot.edit_message_text(
-                        chat_id=OWNER_ID,
-                        message_id=card_id,
-                        text=text,
-                        parse_mode="Markdown",
-                        reply_markup=InlineKeyboardMarkup(keyboard),
-                    )
-                except Exception:
-                    pass
+                await _safe_edit_by_id(
+                    ctx.bot, OWNER_ID, card_id, text, reply_markup=InlineKeyboardMarkup(keyboard)
+                )
 
             conf = await ctx.bot.send_message(
                 chat_id=OWNER_ID,
-                text=f"✅ *{status_text}*\n📂 `{new_folder.name}`",
+                text=f"✅ *{escape_tg_md(status_text)}*\n📂 `{escape_tg_md(new_folder.name)}`",
                 parse_mode="Markdown",
             )
             delete_later(ctx.bot, OWNER_ID, conf.message_id, delay=3.0)
@@ -3002,20 +3020,13 @@ async def on_owner_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
             if card_id:
                 from_report = bool(ctx.bot_data.get("artist_from_report"))
                 text, keyboard = _render_album_artists_view(new_folder, from_report=from_report)
-                try:
-                    await ctx.bot.edit_message_text(
-                        chat_id=OWNER_ID,
-                        message_id=card_id,
-                        text=text,
-                        parse_mode="Markdown",
-                        reply_markup=InlineKeyboardMarkup(keyboard),
-                    )
-                except Exception:
-                    pass
+                await _safe_edit_by_id(
+                    ctx.bot, OWNER_ID, card_id, text, reply_markup=InlineKeyboardMarkup(keyboard)
+                )
 
             conf = await ctx.bot.send_message(
                 chat_id=OWNER_ID,
-                text=f"✅ *{status_text}*\n📂 `{new_folder.name}`",
+                text=f"✅ *{escape_tg_md(status_text)}*\n📂 `{escape_tg_md(new_folder.name)}`",
                 parse_mode="Markdown",
             )
             delete_later(ctx.bot, OWNER_ID, conf.message_id, delay=3.0)

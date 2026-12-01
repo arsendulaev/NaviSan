@@ -1,21 +1,16 @@
-"""Поиск и скачивание обложек через MusicHoarders API (ADR-0012).
+"""Поиск и скачивание обложек через прямые публичные API (Deezer, iTunes/Apple Music, Яндекс Музыка).
 
-Модуль отправляет HTTP POST на covers.musichoarders.xyz, читает NDJSON-поток
-с результатами из нескольких стриминговых сервисов, дедуплицирует кандидатов
-по URL полноразмерного изображения и возвращает готовый список.
-
-Скачивание выбранной обложки — отдельная функция: бот вызывает её после того,
-как пользователь нажал кнопку в Telegram.
+Модуль запрашивает обложки напрямую у стриминговых сервисов без сторонних
+прокси-агрегаторов и без необходимости API-ключей (для Deezer и iTunes/Apple Music),
+оценивает релевантность, определяет реальное разрешение и возвращает готовый список.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
 import struct
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
@@ -36,17 +31,15 @@ log = logging.getLogger(__name__)
 
 # ── Константы ────────────────────────────────────────────────────────────────
 
-API_URL = "https://covers.musichoarders.xyz/api/search"
+DEEZER_API_URL = "https://api.deezer.com/search/album"
+ITUNES_API_URL = "https://itunes.apple.com/search"
 YANDEX_API_URL = "https://api.music.yandex.net/search"
 
-# Apple Music исключён: CDN отдаёт WebP под расширением .jpg (ADR-0012).
-# yandex опрашивается напрямую через API Яндекс Музыки.
+# Прямые стриминговые источники (без ключей и посредников).
 DEFAULT_SOURCES: tuple[str, ...] = (
     "yandex",
-    "spotify",
+    "itunes",
     "deezer",
-    "tidal",
-    "amazonmusic",
 )
 DEFAULT_COUNTRY = "us"
 
@@ -319,122 +312,141 @@ def _search_yandex_covers(
     return candidates
 
 
-# ── Поиск MusicHoarders ──────────────────────────────────────────────────────
+# ── Поиск Deezer и iTunes (Apple Music) ────────────────────────────────────
 
-def _raw_search_covers(
-    artist: str,
-    album: str,
-    *,
-    country: str = DEFAULT_COUNTRY,
-    sources: tuple[str, ...] = ("amazonmusic", "deezer", "spotify", "tidal"),
-) -> list[CoverCandidate]:
-    """Выполняет один одиночный HTTP POST запрос к covers.musichoarders.xyz."""
-    mh_sources = [s for s in sources if s != "yandex"]
-    if not mh_sources:
+def _search_deezer_covers(artist: str, album: str) -> list[CoverCandidate]:
+    """Ищет обложки альбомов напрямую через публичный Deezer API."""
+    query = f"{artist} {album}".strip() if artist else album.strip()
+    if not query:
         return []
 
-    session_id = uuid.uuid4().hex
-
-    headers = {
-        "User-Agent": _BROWSER_UA,
-        "Content-Type": "application/json",
-        "Referer": "https://covers.musichoarders.xyz/",
-        "Origin": "https://covers.musichoarders.xyz",
-        "x-session": session_id,
-    }
-
-    payload = {
-        "artist": artist,
-        "album": album,
-        "country": country,
-        "sources": mh_sources,
-    }
-
-    log.info("Запрос covers API: '%s' — '%s' (источники: %s)", artist, album, ", ".join(mh_sources))
-
+    log.info("Запрос Deezer API: '%s'", query)
     try:
-        resp = requests.post(
-            API_URL,
-            headers=headers,
-            json=payload,
-            stream=True,
+        resp = requests.get(
+            DEEZER_API_URL,
+            params={"q": query, "limit": 10},
+            headers={"User-Agent": _BROWSER_UA},
             timeout=(_CONNECT_TIMEOUT, _STREAM_TIMEOUT),
         )
         resp.raise_for_status()
+        data = resp.json()
     except requests.RequestException as exc:
-        log.error("Ошибка соединения с covers API: %s", exc)
+        log.warning("Ошибка запроса к Deezer API: %s", exc)
         return []
 
     candidates: list[CoverCandidate] = []
     seen_urls: set[str] = set()
-    sources_pending = set(mh_sources)
+    for alb in data.get("data", []):
+        big_url = alb.get("cover_xl") or alb.get("cover_big") or ""
+        small_url = alb.get("cover_medium") or alb.get("cover_big") or big_url
+        if not big_url or big_url in seen_urls:
+            continue
+        seen_urls.add(big_url)
 
-    try:
-        for raw_line in resp.iter_lines(decode_unicode=True):
-            if not raw_line:
-                continue
+        art_obj = alb.get("artist") or {}
+        cand_artist = (art_obj.get("name") or artist).strip()
+        cand_title = (alb.get("title") or "").strip()
+        width = 1000 if "1000x1000" in big_url else (500 if "500x500" in big_url else None)
 
-            try:
-                obj = json.loads(raw_line)
-            except json.JSONDecodeError:
-                log.debug("Пропущена невалидная JSON-строка: %s", raw_line[:120])
-                continue
-
-            msg_type = obj.get("type")
-
-            if msg_type == "cover":
-                big_url = obj.get("bigCoverUrl", "")
-                small_url = obj.get("smallCoverUrl", "") or big_url
-                if not big_url or big_url in seen_urls:
-                    continue
-
-                # Исключаем видео-обложки (Tidal .mp4 и др.), так как они не являются изображениями
-                if any(ext in big_url.lower() or ext in small_url.lower() for ext in (".mp4", ".m4v", ".webm", ".mov", "/videos/")):
-                    log.debug("  Пропущена видео-обложка: %s", big_url)
-                    continue
-
-                seen_urls.add(big_url)
-                src = obj.get("source", "unknown")
-
-                # Для Spotify smallCoverUrl генерируется со вторичным хешем b273,
-                # который CDN Akamai периодически блокирует или отдаёт 404 серверам Telegram.
-                # bigCoverUrl у Spotify всегда отдаётся стабильно.
-                if src == "spotify" and "i.scdn.co/image/" in big_url:
-                    small_url = big_url
-
-                info = obj.get("releaseInfo", {})
-                candidate = CoverCandidate(
-                    small_url=small_url,
-                    big_url=big_url,
-                    source=src,
-                    title=info.get("title", ""),
-                    artist=info.get("artist", "").strip(),
-                    date=info.get("date"),
-                    tracks=info.get("tracks"),
-                    release_url=info.get("url"),
-                )
-                candidates.append(candidate)
-                log.debug("  ← %s: %s (%s)", candidate.source, candidate.title, candidate.date or "—")
-
-            elif msg_type == "done":
-                done_source = obj.get("source", "")
-                success = obj.get("success", False)
-                sources_pending.discard(done_source)
-                log.debug("  ✓ %s done (success=%s), осталось: %d", done_source, success, len(sources_pending))
-                if not sources_pending:
-                    break
-
-    except requests.exceptions.Timeout:
-        remaining = ", ".join(sources_pending) or "—"
-        log.warning("Таймаут потока, не дождались: %s. Возвращаем %d кандидатов.", remaining, len(candidates))
-
-    except requests.RequestException as exc:
-        log.error("Ошибка чтения потока: %s", exc)
-
-    finally:
-        resp.close()
-
+        candidates.append(
+            CoverCandidate(
+                small_url=small_url,
+                big_url=big_url,
+                source="deezer",
+                title=cand_title,
+                artist=cand_artist,
+                tracks=alb.get("nb_tracks"),
+                release_url=alb.get("link"),
+                width=width,
+                height=width,
+            )
+        )
     return candidates
+
+
+def _search_itunes_covers(
+    artist: str,
+    album: str,
+    *,
+    country: str = DEFAULT_COUNTRY,
+) -> list[CoverCandidate]:
+    """Ищет обложки релизов напрямую через публичный iTunes / Apple Music Search API."""
+    query = f"{artist} {album}".strip() if artist else album.strip()
+    if not query:
+        return []
+
+    log.info("Запрос iTunes API: '%s'", query)
+    try:
+        resp = requests.get(
+            ITUNES_API_URL,
+            params={
+                "term": query,
+                "entity": "album",
+                "country": country,
+                "limit": 10,
+            },
+            headers={"User-Agent": _BROWSER_UA},
+            timeout=(_CONNECT_TIMEOUT, _STREAM_TIMEOUT),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        log.warning("Ошибка запроса к iTunes API: %s", exc)
+        return []
+
+    candidates: list[CoverCandidate] = []
+    seen_urls: set[str] = set()
+    for item in data.get("results", []):
+        art_100 = item.get("artworkUrl100") or item.get("artworkUrl60") or ""
+        if not art_100:
+            continue
+        big_url = re.sub(r"\d+x\d+bb", "3000x3000bb", art_100)
+        small_url = re.sub(r"\d+x\d+bb", "600x600bb", art_100)
+        if big_url in seen_urls:
+            continue
+        seen_urls.add(big_url)
+
+        rel_date = item.get("releaseDate") or ""
+        cand_date = rel_date[:10] if len(rel_date) >= 10 else None
+        cand_title = (item.get("collectionName") or "").strip()
+        cand_artist = (item.get("artistName") or artist).strip()
+
+        candidates.append(
+            CoverCandidate(
+                small_url=small_url,
+                big_url=big_url,
+                source="itunes",
+                title=cand_title,
+                artist=cand_artist,
+                date=cand_date,
+                tracks=item.get("trackCount"),
+                release_url=item.get("collectionViewUrl"),
+            )
+        )
+    return candidates
+
+
+def _search_direct_streaming_covers(
+    artist: str,
+    album: str,
+    *,
+    country: str = DEFAULT_COUNTRY,
+    sources: tuple[str, ...] = ("itunes", "deezer"),
+) -> list[CoverCandidate]:
+    """Выполняет параллельный поиск обложек в iTunes и Deezer."""
+    tasks = []
+    results: list[CoverCandidate] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if "itunes" in sources:
+            tasks.append(pool.submit(_search_itunes_covers, artist, album, country=country))
+        if "deezer" in sources:
+            tasks.append(pool.submit(_search_deezer_covers, artist, album))
+        for fut in tasks:
+            try:
+                results.extend(fut.result())
+            except Exception as exc:
+                log.debug("Ошибка параллельного поиска обложек: %s", exc)
+    return results
 
 
 def search_covers(
@@ -518,12 +530,12 @@ def search_covers(
         except YandexGeoblockError:
             pass
 
-    # 2. Поиск через MusicHoarders (Deezer, Spotify, Tidal, Amazon, Discogs, MusicBrainz)
-    mh_sources = tuple(s for s in sources if s != "yandex")
-    if mh_sources:
+    # 2. Прямой поиск через iTunes / Apple Music и Deezer
+    direct_sources = tuple(s for s in sources if s != "yandex")
+    if direct_sources:
         total_high_matches = 0
         for q_idx, q_artist in enumerate(queries):
-            raw_cands = _raw_search_covers(q_artist, album, country=country, sources=mh_sources)
+            raw_cands = _search_direct_streaming_covers(q_artist, album, country=country, sources=direct_sources)
             new_high_matches = 0
             for c in raw_cands:
                 if not c.big_url or c.big_url in seen_urls:
@@ -544,7 +556,7 @@ def search_covers(
         # Если поиск по артистам не дал ни одного высокого совпадения,
         # пробуем запрос чисто по названию альбома (для уникальных названий вроде "Умшакалака")
         if total_high_matches == 0:
-            raw_cands = _raw_search_covers("", album, country=country, sources=mh_sources)
+            raw_cands = _search_direct_streaming_covers("", album, country=country, sources=direct_sources)
             for c in raw_cands:
                 if not c.big_url or c.big_url in seen_urls:
                     continue
@@ -690,13 +702,9 @@ def probe_image_dimensions(url: str, timeout: float = 2.0) -> tuple[int, int] | 
 
 
 DEFAULT_SOURCE_DIMENSIONS: dict[str, tuple[int, int]] = {
-    "tidal": (1425, 1425),
-    "amazonmusic": (1425, 1425),
-    "spotify": (1425, 1425),
-    "deezer": (1400, 1400),
+    "itunes": (1400, 1400),
+    "deezer": (1000, 1000),
     "yandex": (1000, 1000),
-    "musicbrainz": (1200, 1200),
-    "discogs": (600, 600),
 }
 
 
@@ -754,13 +762,9 @@ def _candidate_quality_key(c: CoverCandidate) -> tuple[int, int, int]:
     area = w * h
     min_side = min(w, h)
     source_weights = {
-        "tidal": 60,
-        "amazonmusic": 55,
+        "itunes": 60,
         "deezer": 50,
-        "spotify": 40,
-        "yandex": 30,
-        "musicbrainz": 20,
-        "discogs": 10,
+        "yandex": 40,
     }
     src_weight = source_weights.get(c.source, 0)
     return (area, min_side, src_weight)

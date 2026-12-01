@@ -3,7 +3,7 @@
 
 Позволяет одной командой привести всю существующую коллекцию к эталонному стандарту:
   1. Очистка от ID3-мусора и санитизация тегов (FLACSurgeon + TagSanitizer).
-  2. Проверка и поиск недостающих качественных обложек (covers.musichoarders).
+  2. Проверка и поиск недостающих качественных обложек (Deezer / iTunes / Яндекс Музыка).
   3. Поиск и сохранение синхронизированных текстов (.lrc) с LRCLIB и Genius.
   4. Приведение треков к формату '01. Title.flac' и папок к 'Artist - Album'.
 
@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from pipeline import upgrade_album, album_has_cover
+from pipeline import upgrade_album
 
 
 def main() -> None:

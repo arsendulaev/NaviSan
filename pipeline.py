@@ -482,16 +482,29 @@ def _force_remove_readonly(func, path, exc_info):
         pass
 
 
-def ensure_open_permissions(target: Path, uid: int = 1000, gid: int = 1000) -> None:
-    """Выставляет владельца 1000:1000 (при работе от root) и права 0777/0666,
-    чтобы FileBrowser, Navidrome и Puddletag имели полный доступ к файлам.
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def ensure_open_permissions(
+    target: Path,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """Выставляет владельца PUID:PGID (по умолчанию 1000:1000 при работе от root)
+    и права 0777/0666, чтобы FileBrowser, Navidrome и Puddletag имели полный доступ к файлам.
     """
+    target_uid = uid if uid is not None else _env_int("PUID", 1000)
+    target_gid = gid if gid is not None else _env_int("PGID", 1000)
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
     items = [target, *target.rglob("*")] if target.is_dir() else [target]
     for p in items:
         try:
             if is_root and hasattr(os, "chown"):
-                os.chown(p, uid, gid)
+                os.chown(p, target_uid, target_gid)
         except Exception:
             pass
         try:
@@ -908,15 +921,16 @@ def get_album_artist_suggestions(folder: Path) -> list[str]:
 
 
 def parse_artist_input(raw: str, sanitizer: TagSanitizer | None = None) -> list[str]:
-    """Разбирает пользовательскую строку исполнителей (запятые, точки с запятой, слеши, feat).
-    
-    Приводит каждого исполнителя к каноническому виду через TagSanitizer и базу Navidrome.
+    """Разбирает пользовательскую строку исполнителей при ручном вводе из бота.
+
+    Сохраняет точное написание и регистр пользователя (включая '&', ',', 'and', 'x', '/').
+    Для указания нескольких отдельных тегов ARTIST/ALBUMARTIST использует ';' или перенос строки.
     """
     raw_clean = (raw or "").strip()
     if not raw_clean:
         return []
-    s = sanitizer if sanitizer is not None else TagSanitizer()
-    return s.process_artists(raw_clean)
+    parts = [p.strip() for p in re.split(r"[;\n]+", raw_clean) if p.strip()]
+    return list(dict.fromkeys(parts))
 
 
 def add_track_artist(track_path: Path, new_artist: str) -> list[str]:
@@ -1594,26 +1608,12 @@ def enrich_album_online_metadata(folder: Path, force: bool = False) -> tuple[int
     return marked_count, label_applied
 
 
-def enrich_album_explicit_tags(folder: Path, force: bool = False) -> int:
-    """Обратная совместимость: возвращает количество треков с explicit."""
-    exp_count, _ = enrich_album_online_metadata(folder, force=force)
-    return exp_count
-
-
-# ── Пакетная идеализация библиотеки ──────────────────────────────────────────
-
 def album_has_cover(album_dir: Path) -> bool:
-    """Проверяет наличие обложки в папке альбома или встроенной в FLAC."""
-    for ext in ("cover.jpg", "cover.png", "folder.jpg", "folder.png"):
-        if (album_dir / ext).exists():
+    """Проверяет наличие внешнего файла обложки в папке альбома."""
+    for ext in ("cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png"):
+        p = album_dir / ext
+        if p.exists() and p.is_file() and p.stat().st_size > 0:
             return True
-    for f in sorted(album_dir.rglob("*.flac")):
-        try:
-            audio = FLAC(str(f))
-            if audio.pictures and len(audio.pictures[0].data) > 30_000:
-                return True
-        except Exception:
-            continue
     return False
 
 

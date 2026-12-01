@@ -51,6 +51,8 @@ KNOWN_COMPOUND_ARTISTS: frozenset[str] = frozenset({
 class TagSanitizer:
     """Санитизация и приведение имён артистов к единому стандарту."""
 
+    _logged_db_paths: set[str] = set()
+
     def __init__(
         self,
         db_path: str | Path | None = None,
@@ -78,12 +80,11 @@ class TagSanitizer:
         if env_val:
             candidates.append(env_val)
 
-        # Стандартные пути (внутри Docker, в текущей папке, рядом с кодом, локальный dev)
+        # Стандартные пути (внутри Docker, в текущей папке, рядом с кодом)
         candidates.extend([
             "/data/navidrome.db",
             "navidrome.db",
             str(Path(__file__).parent / "navidrome.db"),
-            "/home/arsen/Downloads/navidrome.db",
         ])
 
         for cand in candidates:
@@ -125,7 +126,9 @@ class TagSanitizer:
                 cursor = conn.cursor()
                 cursor.execute("SELECT count(*) FROM artist")
                 count = cursor.fetchone()[0]
-                log.info("TagSanitizer: подключена база Navidrome %s (артистов в базе: %d)", self.db_path, count)
+                if self.db_path not in TagSanitizer._logged_db_paths:
+                    TagSanitizer._logged_db_paths.add(self.db_path)
+                    log.info("TagSanitizer: подключена база Navidrome %s (артистов в базе: %d)", self.db_path, count)
         except Exception as e:
             log.warning("TagSanitizer: ошибка чтения базы Navidrome (%s): %s", self.db_path, e)
 

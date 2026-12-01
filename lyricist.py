@@ -959,20 +959,6 @@ class LyricManager:
             log.error("Ошибка при обработке текста для %s: %s", path.name, e)
             return f"Ошибка: {e}"
 
-    def save_manual_lyrics(self, lrc_path: Path, text: str) -> LyricResult:
-        """Сохраняет вручную введённый текст в файл .lrc."""
-        text = text.strip()
-        is_sync = has_timestamps(text)
-        lrc_path.write_text(text, encoding="utf-8")
-        try:
-            lrc_path.chmod(0o664)
-            flac_path = lrc_path.with_suffix(".flac")
-            if flac_path.exists():
-                os.utime(str(flac_path), None)
-        except Exception:
-            pass
-        return LyricResult(text=text, is_synced=is_sync, source="manual")
-
 
 def audit_library_lyrics(library_dir: str | Path) -> dict:
     """Аудит наличия и синхронизации текстов песен по всей музыкальной библиотеке.

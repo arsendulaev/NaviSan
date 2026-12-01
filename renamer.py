@@ -261,14 +261,6 @@ class FileSystemManager:
         # 2. Удаляем исходную папку
         shutil.rmtree(src, ignore_errors=True)
 
-        # 3. Синхронизируем обложку альбома в добавленные треки
-        dst_cover = None
-        for cname in ("cover.jpg", "cover.jpeg", "cover.png", "folder.jpg"):
-            cp = dst / cname
-            if cp.exists() and cp.stat().st_size > 0:
-                dst_cover = cp
-                break
-
         # 3. Очистка встроенных обложек в добавленных треках (обложка хранится в cover.jpg)
         for tr in added_tracks:
             if tr.exists():

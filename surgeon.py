@@ -11,11 +11,10 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 from pathlib import Path
 
-from mutagen.flac import FLAC, Picture
+from mutagen.flac import FLAC
 
 from sanitizer import TagSanitizer
 
@@ -123,38 +122,6 @@ class FLACSurgeon:
                 self.strip_replaygain = False
         else:
             self.strip_replaygain = strip_replaygain
-
-    def _embed_cover_from_file(
-        self,
-        audio: FLAC,
-        folder_path: str | Path,
-        force_update: bool = False,
-    ) -> None:
-        """Вшивает обложку из локального cover.jpg, если он существует (ADR-0012)."""
-        if force_update:
-            audio.clear_pictures()
-
-        if audio.pictures:
-            return
-
-        cover_path = Path(folder_path) / "cover.jpg"
-        if not cover_path.exists():
-            return
-
-        try:
-            img_data = cover_path.read_bytes()
-            if not img_data:
-                return
-
-            pic = Picture()
-            pic.type = 3
-            pic.mime = "image/jpeg"
-            pic.desc = "Front Cover"
-            pic.data = img_data
-            audio.add_picture(pic)
-            log.debug("Обложка вшита из %s", cover_path.name)
-        except OSError as e:
-            log.warning("Не удалось прочитать обложку %s: %s", cover_path, e)
 
     def heal_file(self, filepath: str | Path, force_update: bool = False) -> None:
         """Главный конвейер очистки метаданных FLAC-файла.

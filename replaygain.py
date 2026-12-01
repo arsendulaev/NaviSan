@@ -274,47 +274,6 @@ def remove_replaygain(album_dir: str | Path) -> tuple[bool, str]:
         return False, str(e)
 
 
-def audit_library_replaygain(library_dir: str | Path) -> dict:
-    """Аудит наличия ReplayGain по всей библиотеке."""
-    root = Path(library_dir)
-    if not root.exists():
-        return {"total": 0, "with_gain": 0, "missing": 0, "albums_missing": []}
-
-    all_albums = sorted([
-        d for d in root.iterdir()
-        if d.is_dir() and any(f.suffix.lower() == ".flac" for f in d.rglob("*.flac") if f.is_file())
-    ])
-
-    total_tracks = 0
-    with_gain_tracks = 0
-    missing_gain_tracks = 0
-    albums_missing = []
-
-    for alb in all_albums:
-        flacs = sorted(alb.rglob("*.flac"))
-        if not flacs:
-            continue
-        total_tracks += len(flacs)
-
-        alb_has_missing = False
-        for f in flacs:
-            if has_replaygain(f):
-                with_gain_tracks += 1
-            else:
-                missing_gain_tracks += 1
-                alb_has_missing = True
-
-        if alb_has_missing:
-            albums_missing.append(alb)
-
-    return {
-        "total": total_tracks,
-        "with_gain": with_gain_tracks,
-        "missing": missing_gain_tracks,
-        "albums_missing": albums_missing,
-    }
-
-
 def strip_library_replaygain(
     library_dir: str | Path,
     progress_callback: Any | None = None,
