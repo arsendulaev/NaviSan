@@ -346,7 +346,13 @@ def _search_deezer_covers(artist: str, album: str) -> list[CoverCandidate]:
         art_obj = alb.get("artist") or {}
         cand_artist = (art_obj.get("name") or artist).strip()
         cand_title = (alb.get("title") or "").strip()
-        width = 1000 if "1000x1000" in big_url else (500 if "500x500" in big_url else None)
+        if "1000x1000" in big_url:
+            big_url = big_url.replace("1000x1000", "1400x1400")
+            width = 1400
+        elif "500x500" in big_url:
+            width = 500
+        else:
+            width = None
 
         candidates.append(
             CoverCandidate(
