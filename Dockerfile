@@ -47,4 +47,7 @@ RUN git config --global --add safe.directory /app \
 # .env монтируется снаружи как volume — не копируем его в образ
 # Точки монтирования описаны в docker-compose.yml
 
+# Порт встроенного HTTP-сервера Telegram Mini App (covers.musichoarders.xyz picker)
+EXPOSE 8090
+
 CMD ["python", "bot.py"]

@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import os
+import secrets
 import time
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
+from urllib.parse import quote
 
 # Разрешаем полный доступ rw-rw-rw- (0666) и rwxrwxrwx (0777) для всех создаваемых файлов и папок,
 # чтобы исключить ошибки прав доступа между контейнерами, хостом, FileBrowser и Navidrome.
@@ -31,7 +35,6 @@ try:
 except Exception:
     pass
 
-import requests
 from dotenv import load_dotenv
 from mutagen.flac import FLAC
 from telegram import (
@@ -39,6 +42,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.error import BadRequest, NetworkError, TimedOut, TelegramError
 from telegram.request import HTTPXRequest
@@ -52,6 +56,7 @@ from telegram.ext import (
 )
 
 from covers import CoverCandidate, search_covers
+from webapp import DEFAULT_MH_SOURCES, WebAppServer
 from lyricist import LyricManager, has_timestamps, preview_lyrics, audit_library_lyrics
 from pipeline import (
     album_info,
@@ -148,18 +153,20 @@ STAGING: Path = Path(os.environ.get("NAVISAN_STAGING", "/staging"))
 LIBRARY: Path = Path(os.environ.get("NAVISAN_LIBRARY", "/library"))
 DB_PATH: str = TagSanitizer().db_path
 DEFAULT_ACTION: str = os.environ.get("NAVISAN_DEFAULT_ACTION", "manual").lower()
+WEBAPP_URL: str = os.environ.get("NAVISAN_WEBAPP_URL", "").strip().rstrip("/")
+try:
+    WEBAPP_PORT: int = int(os.environ.get("NAVISAN_WEBAPP_PORT", "8090"))
+except ValueError:
+    WEBAPP_PORT = 8090
 
 
 # ── Состояние сессии (State Machine) ──────────────────────────────────────────
 
 class SessionState(Enum):
     """Этапы обработки одного альбома."""
-    COVER_PENDING = auto()   # слайдшоу показано, ждём выбора
+    COVER_PENDING = auto()   # карточка выбора обложки открыта, ждём выбора
     PROCESSING = auto()      # pipeline работает
     DONE = auto()            # завершено
-
-
-PAGE_SIZE = 4
 
 
 @dataclass
@@ -171,24 +178,35 @@ class AlbumSession:
     artist: str = ""
     album: str = ""
     n_tracks: int = 0
-    candidates: list[CoverCandidate] = field(default_factory=list)
     chosen_cover: CoverCandidate | None = None
     custom_cover_path: Path | None = None
-    picker_message_id: int | None = None # ID сообщения со слайдшоу
+    picker_message_id: int | None = None # ID сообщения выбора обложки
     is_recover: bool = False            # True для смены обложки в Library через /cover
-    page: int = 0
+    web_token: str = ""                 # Одноразовый токен сессии для Mini App
 
 
 def _musichoarders_url(artist: str, album: str) -> str:
     """Формирует прямую ссылку для ручного поиска обложки на covers.musichoarders.xyz."""
-    from urllib.parse import quote
     params = []
     if artist:
         params.append(f"artist={quote(artist)}")
     if album:
         params.append(f"album={quote(album)}")
-    params.append("sources=spotify,deezer,tidal,amazonmusic,applemusic,yandex")
+    params.append(f"sources={DEFAULT_MH_SOURCES}")
     return f"https://covers.musichoarders.xyz/?{'&'.join(params)}"
+
+
+def _webapp_picker_url(session: AlbumSession) -> str:
+    """Формирует HTTPS-ссылку Telegram Mini App с параметрами релиза и одноразовым sid."""
+    params = [
+        f"sid={quote(session.web_token)}",
+        f"sources={quote(DEFAULT_MH_SOURCES)}",
+    ]
+    if session.artist:
+        params.append(f"artist={quote(session.artist)}")
+    if session.album:
+        params.append(f"album={quote(session.album)}")
+    return f"{WEBAPP_URL}/picker?{'&'.join(params)}"
 
 
 # Один активный сеанс на пользователя
@@ -206,154 +224,10 @@ def _owner_only(func):
     return wrapper
 
 
-# ── Нативный Telegram Slideshow (Rich Message) ────────────────────────────────
-
-async def _send_native_slideshow(
-    app: Application,
-    session: AlbumSession,
-) -> int:
-    """Отправляет нативный Telegram Slideshow через метод sendRichMessage."""
-    total_candidates = len(session.candidates)
-    total_pages = max(1, (total_candidates + PAGE_SIZE - 1) // PAGE_SIZE)
-    current_page = session.page % total_pages
-    start_idx = current_page * PAGE_SIZE
-    end_idx = min(start_idx + PAGE_SIZE, total_candidates)
-    display = session.candidates[start_idx:end_idx]
-
-    slideshow_blocks = []
-    for i, c in enumerate(display):
-        global_idx = start_idx + i
-        caption_parts = [f"#{global_idx + 1} · [{c.source}]"]
-        if c.resolution_str:
-            caption_parts.append(f"· {c.resolution_str}")
-        if c.date:
-            caption_parts.append(f"({c.date})")
-        if c.tracks:
-            caption_parts.append(f"· {c.tracks} треков")
-        slide_caption = " ".join(caption_parts)
-
-        slideshow_blocks.append({
-            "type": "photo",
-            "photo": {
-                "type": "photo",
-                "media": c.small_url,
-            },
-            "caption": {
-                "text": slide_caption,
-            },
-        })
-
-    # Кнопки с номерами, названиями источников и разрешением (по 2 в ряд)
-    buttons = []
-    for i, c in enumerate(display):
-        global_idx = start_idx + i
-        res_part = f" ({c.resolution_str})" if c.resolution_str else ""
-        buttons.append(
-            InlineKeyboardButton(f"{global_idx + 1}. {c.source}{res_part}", callback_data=f"cover:pick:{global_idx}")
-        )
-
-    keyboard = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
-
-    if total_pages > 1:
-        keyboard.append([
-            InlineKeyboardButton(
-                f"🔄 Другие варианты ({current_page + 1}/{total_pages})",
-                callback_data="cover:next_page",
-            )
-        ])
-
-    keyboard.append([
-        InlineKeyboardButton("🌐 Открыть в MusicHoarders", url=_musichoarders_url(session.artist, session.album))
-    ])
-
-    skip_text = "⏭️ Оставить текущую" if session.is_recover else "⏭️ Без обложки"
-    keyboard.append([
-        InlineKeyboardButton(skip_text, callback_data="cover:skip"),
-        InlineKeyboardButton("❌ Отмена", callback_data="cover:cancel"),
-    ])
-
-    page_info = f" (варианты {current_page + 1}/{total_pages})" if total_pages > 1 else ""
-    header_text = (
-        f"🖼️ Смена обложки: {session.artist} — {session.album}{page_info}\n💬 Или пришлите фото / ссылку на обложку в чат."
-        if session.is_recover
-        else f"📥 Новый релиз: {session.artist} — {session.album} ({session.n_tracks} треков){page_info}\n💬 Или пришлите фото / ссылку на обложку в чат."
-    )
-
-    payload = {
-        "chat_id": OWNER_ID,
-        "rich_message": {
-            "blocks": [
-                {
-                    "type": "paragraph",
-                    "text": header_text,
-                },
-                {
-                    "type": "slideshow",
-                    "blocks": slideshow_blocks,
-                },
-            ]
-        },
-        "reply_markup": {
-            "inline_keyboard": [
-                [
-                    {"text": b.text, "url": b.url} if b.url else {"text": b.text, "callback_data": b.callback_data}
-                    for b in row
-                ]
-                for row in keyboard
-            ]
-        },
-    }
-
-    try:
-        res = await app.bot._do_post("sendRichMessage", payload)
-        return res.get("message_id")
-    except Exception as exc:
-        err_str = str(exc).lower()
-        if "wrong type of the web page content" in err_str or "bad request" in err_str:
-            log.warning("sendRichMessage отклонен Telegram ('%s'). Выполняем автоисправление кандидатов страницы...", exc)
-            # 1. Пробуем заменить small_url на big_url у тех кандидатов, где они различаются
-            candidates_list = list(session.candidates)
-            fixed_any = False
-            for i, c in enumerate(display):
-                if c.small_url != c.big_url:
-                    g_idx = start_idx + i
-                    candidates_list[g_idx] = replace(c, small_url=c.big_url)
-                    fixed_any = True
-
-            if fixed_any:
-                session.candidates = candidates_list
-                log.info("Повторная попытка sendRichMessage с big_url...")
-                try:
-                    return await _send_native_slideshow(app, session)
-                except Exception:
-                    pass
-
-            # 2. Если замена не помогла, исключаем сбойных кандидатов из session.candidates
-            valid_cands = []
-            for c in session.candidates:
-                if c in display:
-                    try:
-                        r = requests.get(c.small_url, timeout=2.0, headers={"User-Agent": "Mozilla/5.0"})
-                        if r.status_code == 200 and "image" in r.headers.get("content-type", "").lower():
-                            valid_cands.append(c)
-                        else:
-                            log.warning("Исключена сбойная обложка [%s]: %s (status=%d, ctype=%s)", c.source, c.small_url, r.status_code, r.headers.get("content-type", ""))
-                    except Exception as test_exc:
-                        log.warning("Исключена сбойная обложка [%s]: %s (ошибка: %s)", c.source, c.small_url, test_exc)
-                else:
-                    valid_cands.append(c)
-
-            if len(valid_cands) < len(session.candidates) and valid_cands:
-                session.candidates = valid_cands
-                log.info("Исключены сбойные кандидаты, осталось %d. Повторная отправка...", len(valid_cands))
-                return await _send_native_slideshow(app, session)
-        raise
-
-
-# ── Основной flow: обнаружение релиза ─────────────────────────────────────────
+# ── Основной flow: обнаружение релиза и выбор обложки через MusicHoarders ────
 
 async def _on_new_release(folder: Path, app: Application, is_recover: bool = False) -> None:
-    """Запускает поиск обложек и открывает нативный слайдшоу."""
+    """Отправляет карточку выбора обложки через MusicHoarders Mini App (или запускает auto-режим)."""
     if not is_recover and count_flacs(folder) == 1:
         loop = asyncio.get_running_loop()
         try:
@@ -366,30 +240,43 @@ async def _on_new_release(folder: Path, app: Application, is_recover: bool = Fal
 
     log.info("Релиз для обработки: %s — %s (is_recover=%s)", artist, album, is_recover)
 
+    # Автоматический режим (если в .env явно задано NAVISAN_DEFAULT_ACTION=auto)
+    if DEFAULT_ACTION == "auto" and not is_recover:
+        loop = asyncio.get_running_loop()
+        candidates: list[CoverCandidate] = await loop.run_in_executor(
+            None, lambda: search_covers(artist, album) if (artist and album) else []
+        )
+        chosen = candidates[0] if candidates else None
+        session = AlbumSession(
+            state=SessionState.PROCESSING,
+            folder=folder,
+            artist=artist,
+            album=album,
+            n_tracks=n_tracks,
+            chosen_cover=chosen,
+            is_recover=False,
+        )
+        _sessions[OWNER_ID] = session
+        res_info = f" ({chosen.resolution_str})" if (chosen and chosen.resolution_str) else ""
+        cover_info = f"обложка #{1} [{chosen.source}]{res_info}" if chosen else "без обложки"
+        proc_msg = await app.bot.send_message(
+            chat_id=OWNER_ID,
+            text=f"⚙️ *Автоматическая обработка релиза ({cover_info}):*\n🎵 {escape_tg_md(artist)} — {escape_tg_md(album)}",
+            parse_mode="Markdown",
+        )
+        await _execute_pipeline_and_report(proc_msg, app, session)
+        return
+
     existing_note = ""
     if not is_recover and LIBRARY.exists() and artist and album:
         from renamer import FileSystemManager
         probe_folder = folder.parent / FileSystemManager().clean_name(f"{artist} - {album}")
         existing_dest = find_existing_library_album(probe_folder, LIBRARY)
         if existing_dest:
-            existing_note = f"\nℹ️ *Альбом уже есть в библиотеке:* `{existing_dest.name}`\n_Новые треки будут объединены с ним без создания дубликатов._\n"
-
-    header = f"🖼️ *Смена обложки в {LIBRARY.name}*" if is_recover else f"📥 *Новый релиз в {INBOX.name}*"
-    status_msg = await app.bot.send_message(
-        chat_id=OWNER_ID,
-        text=(
-            f"{header}\n\n"
-            f"🎵 {artist} — {album}\n"
-            f"📂 `{folder.name}` ({n_tracks} треков){existing_note}\n\n"
-            f"🔍 Ищу обложки на стримингах…"
-        ),
-        parse_mode="Markdown",
-    )
-
-    loop = asyncio.get_running_loop()
-    candidates: list[CoverCandidate] = await loop.run_in_executor(
-        None, lambda: search_covers(artist, album) if (artist and album) else []
-    )
+            existing_note = (
+                f"\nℹ️ *Альбом уже есть в библиотеке:* `{escape_tg_md(existing_dest.name)}`\n"
+                "_Новые треки будут объединены с ним без создания дубликатов._\n"
+            )
 
     session = AlbumSession(
         state=SessionState.COVER_PENDING,
@@ -397,67 +284,165 @@ async def _on_new_release(folder: Path, app: Application, is_recover: bool = Fal
         artist=artist,
         album=album,
         n_tracks=n_tracks,
-        candidates=candidates,
         is_recover=is_recover,
-        page=0,
+        web_token=secrets.token_urlsafe(24),
     )
     _sessions[OWNER_ID] = session
 
-    # Удаляем временное сообщение "Ищу обложки…", чтобы не засорять чат
-    try:
-        await app.bot.delete_message(chat_id=OWNER_ID, message_id=status_msg.message_id)
-    except Exception:
-        pass
-
-    # Автоматический режим (если в .env задано NAVISAN_DEFAULT_ACTION=auto)
-    if DEFAULT_ACTION == "auto" and not is_recover:
-        chosen = candidates[0] if candidates else None
-        session.chosen_cover = chosen
-        session.state = SessionState.PROCESSING
-        res_info = f" ({chosen.resolution_str})" if (chosen and chosen.resolution_str) else ""
-        cover_info = f"обложка #{1} [{chosen.source}]{res_info}" if chosen else "без обложки"
-        proc_msg = await app.bot.send_message(
-            chat_id=OWNER_ID,
-            text=f"⚙️ *Автоматическая обработка релиза ({cover_info}):*\n🎵 {artist} — {album}",
-            parse_mode="Markdown",
+    if WEBAPP_URL.startswith("https://"):
+        mh_btn = InlineKeyboardButton(
+            "🖼️ Выбрать обложку (MusicHoarders)",
+            web_app=WebAppInfo(url=_webapp_picker_url(session)),
         )
-        await _execute_pipeline_and_report(proc_msg, app, session)
-        return
+        hint_text = (
+            "Нажми кнопку ниже — откроется `https://covers.musichoarders.xyz`, "
+            "кликни по нужной обложке, и она загрузится автоматически.\n"
+            "_Также можно прислать фото, файл или прямую ссылку в чат._"
+        )
+    else:
+        mh_btn = InlineKeyboardButton(
+            "🌐 Открыть covers.musichoarders.xyz",
+            url=_musichoarders_url(artist, album),
+        )
+        hint_text = (
+            "Открой `https://covers.musichoarders.xyz` по кнопке ниже и пришли в чат "
+            "ссылку на обложку или само изображение.\n"
+            "_(Для выбора в 1 клик через Mini App укажи `NAVISAN_WEBAPP_URL` в `.env`)_"
+        )
 
-    if candidates:
-        try:
-            msg_id = await _send_native_slideshow(app, session)
-            session.picker_message_id = msg_id
-            return
-        except Exception as e:
-            log.warning("Не удалось отправить rich message slideshow: %s. Падаем на кнопки.", e)
-
-    # Если обложек не найдено или произошла ошибка
+    skip_text = "⏭️ Оставить текущую" if is_recover else "⏭️ Без обложки"
     keyboard = [
-        [InlineKeyboardButton("🌐 Открыть в MusicHoarders", url=_musichoarders_url(artist, album))],
-        [InlineKeyboardButton("⏭️ Продолжить без обложки", callback_data="cover:skip")],
-        [InlineKeyboardButton("❌ Отмена", callback_data="cover:cancel")],
+        [mh_btn],
+        [
+            InlineKeyboardButton(skip_text, callback_data="cover:skip"),
+            InlineKeyboardButton("❌ Отмена", callback_data="cover:cancel"),
+        ],
     ]
-    no_covers_msg = await app.bot.send_message(
+
+    header = f"🖼️ *Смена обложки в {LIBRARY.name}*" if is_recover else f"📥 *Новый релиз в {INBOX.name}*"
+    tracks_part = f" ({n_tracks} треков)" if not is_recover else ""
+    card_text = (
+        f"{header}\n\n"
+        f"🎵 *{escape_tg_md(artist)} — {escape_tg_md(album)}*\n"
+        f"📂 `{escape_tg_md(folder.name)}`{tracks_part}{existing_note}\n\n"
+        f"{hint_text}"
+    )
+
+    picker_msg = await app.bot.send_message(
         chat_id=OWNER_ID,
-        text=(
-            f"😕 Обложки для *{escape_tg_md(artist)} — {escape_tg_md(album)}* не найдены на стримингах.\n\n"
-            "💬 Можешь найти обложку через кнопку ниже и прислать её фото, файл или прямую ссылку в чат."
-        ),
+        text=card_text,
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
-    session.picker_message_id = no_covers_msg.message_id
+    session.picker_message_id = picker_msg.message_id
 
 
-# ── Обработчик выбора обложки ─────────────────────────────────────────────────
+async def _finish_webapp_pick(app: Application, session: AlbumSession, chosen: CoverCandidate) -> None:
+    """Фоновое скачивание обложки, выбранной в MusicHoarders Mini App, и запуск пайплайна."""
+    res_note = f" ({chosen.resolution_str})" if chosen.resolution_str else ""
+    msg_id = session.picker_message_id
+
+    if session.is_recover:
+        wait_txt = f"⏳ Скачиваю обложку `[{escape_tg_md(chosen.source)}]`{res_note}…"
+        if msg_id:
+            await _safe_edit_by_id(app.bot, OWNER_ID, msg_id, wait_txt)
+        else:
+            m = await app.bot.send_message(chat_id=OWNER_ID, text=wait_txt, parse_mode="Markdown")
+            msg_id = m.message_id
+
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(None, lambda: update_album_cover(session.folder, chosen))
+        except Exception as e:
+            session.state = SessionState.DONE
+            await _safe_edit_by_id(
+                app.bot, OWNER_ID, msg_id, f"❌ Ошибка скачивания обложки: `{escape_tg_md(str(e))}`"
+            )
+            delete_later(app.bot, OWNER_ID, msg_id, delay=7.0)
+            return
+
+        session.state = SessionState.DONE
+        final_text = (
+            f"✅ *Обложка успешно обновлена!*\n\n"
+            f"🎵 {escape_tg_md(session.artist)} — {escape_tg_md(session.album)}\n"
+            f"📂 `{escape_tg_md(session.folder.name)}`\n"
+            f"{res}"
+        )
+        await _safe_edit_by_id(app.bot, OWNER_ID, msg_id, final_text)
+        delete_later(app.bot, OWNER_ID, msg_id, delay=6.0)
+        return
+
+    wait_txt = f"⏳ Выбрана обложка `[{escape_tg_md(chosen.source)}]`{res_note}\n⚙️ Обрабатываю релиз…"
+    if msg_id:
+        await _safe_edit_by_id(app.bot, OWNER_ID, msg_id, wait_txt)
+        status_ref = SimpleNamespace(message_id=msg_id)
+    else:
+        status_ref = await app.bot.send_message(chat_id=OWNER_ID, text=wait_txt, parse_mode="Markdown")
+
+    await _execute_pipeline_and_report(status_ref, app, session)
+
+
+async def _handle_webapp_pick(app: Application, sid: str, pick: dict) -> tuple[bool, str]:
+    """Обработчик POST /api/pick от встроенного сервера Mini App."""
+    session = _sessions.get(OWNER_ID)
+    if not session or session.state != SessionState.COVER_PENDING or not session.web_token:
+        return False, "Сессия выбора обложки уже завершена или устарела."
+
+    if not hmac.compare_digest(session.web_token, sid):
+        return False, "Недействительный токен сессии (откройте свежее меню выбора в боте)."
+
+    big_url = str(pick.get("bigCoverUrl") or pick.get("smallCoverUrl") or "").strip()
+    small_url = str(pick.get("smallCoverUrl") or big_url).strip()
+    if not big_url.startswith(("http://", "https://")):
+        return False, "Сайт не передал корректный URL изображения."
+
+    if any(ext in big_url.lower() for ext in (".mp4", ".m4v", ".webm", ".mov", "/videos/")):
+        return False, "Анимированные видео-обложки (.mp4) не поддерживаются — выберите статичную обложку."
+
+    src = str(pick.get("source") or "musichoarders").strip()
+    rel_info = pick.get("releaseInfo") if isinstance(pick.get("releaseInfo"), dict) else {}
+    cov_info = pick.get("coverInfo") if isinstance(pick.get("coverInfo"), dict) else {}
+
+    width = cov_info.get("width") if isinstance(cov_info.get("width"), int) else None
+    height = cov_info.get("height") if isinstance(cov_info.get("height"), int) else None
+    tracks = rel_info.get("tracks") if isinstance(rel_info.get("tracks"), int) else None
+
+    chosen = CoverCandidate(
+        small_url=small_url,
+        big_url=big_url,
+        source=src,
+        title=str(rel_info.get("title") or session.album).strip(),
+        artist=str(rel_info.get("artist") or session.artist).strip(),
+        date=str(rel_info.get("date")).strip() if rel_info.get("date") else None,
+        tracks=tracks,
+        release_url=str(rel_info.get("url")).strip() if rel_info.get("url") else None,
+        width=width,
+        height=height,
+    )
+
+    session.web_token = ""
+    session.chosen_cover = chosen
+    session.state = SessionState.PROCESSING
+
+    log.info(
+        "Mini App: выбрана обложка [%s] %s для '%s — %s': %s",
+        chosen.source,
+        chosen.resolution_str or "—",
+        session.artist,
+        session.album,
+        chosen.big_url,
+    )
+    asyncio.create_task(_finish_webapp_pick(app, session, chosen))
+    return True, "OK"
+
+
+# ── Обработчик кнопок пропуска / отмены обложки ───────────────────────────────
 
 async def on_cover_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Обработка выбора кнопки под слайдшоу."""
+    """Обработка кнопок 'Без обложки' и 'Отмена' под карточкой релиза."""
     query = update.callback_query
-    await query.answer()
-
     if update.effective_user.id != OWNER_ID:
+        await query.answer()
         return
 
     session = _sessions.get(OWNER_ID)
@@ -465,28 +450,8 @@ async def on_cover_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         await query.answer("⚠️ Сессия устарела. Запусти поиск заново.", show_alert=True)
         return
 
-    _, action, *args = query.data.split(":")
+    _, action, *_ = query.data.split(":")
 
-    # 1. Переключение на следующую пачку обложек (Round-Robin)
-    if action == "next_page":
-        old_msg_id = query.message.message_id if query.message else session.picker_message_id
-        session.page += 1
-        try:
-            msg_id = await _send_native_slideshow(ctx.application, session)
-            session.picker_message_id = msg_id
-            # Удаляем старое сообщение со слайдшоу только ПОСЛЕ успешного показа новой страницы
-            if old_msg_id:
-                try:
-                    await ctx.bot.delete_message(chat_id=OWNER_ID, message_id=old_msg_id)
-                except Exception:
-                    pass
-        except Exception as e:
-            session.page -= 1
-            log.error("Ошибка при показе следующей страницы обложек: %s", e)
-            await query.answer(f"⚠️ Не удалось загрузить страницу: {e}", show_alert=True)
-        return
-
-    # Для остальных действий (cancel, skip, pick) удаляем сообщение со слайдшоу сразу
     if query.message:
         try:
             await query.delete_message()
@@ -498,70 +463,26 @@ async def on_cover_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         except Exception:
             pass
 
-    # 2. Отмена
+    session.web_token = ""
+
     if action == "cancel":
         session.state = SessionState.DONE
         msg = "Обработка отменена." if not session.is_recover else "Смена обложки отменена."
         await query.answer(f"❌ {msg}")
         return
 
-    # 3. Пропуск обложки
     if action == "skip":
         if session.is_recover:
             session.state = SessionState.DONE
             await query.answer("Обложка оставлена без изменений.")
             return
 
+        await query.answer()
         session.chosen_cover = None
         session.state = SessionState.PROCESSING
         status_msg = await ctx.bot.send_message(chat_id=OWNER_ID, text="⚙️ Обрабатываю релиз без обложки…")
         await _execute_pipeline_and_report(status_msg, ctx, session)
         return
-
-    # 4. Выбор обложки
-    if action == "pick":
-        idx = int(args[0])
-        if not (0 <= idx < len(session.candidates)):
-            await query.answer("❌ Неверный номер обложки.", show_alert=True)
-            return
-
-        chosen = session.candidates[idx]
-        session.chosen_cover = chosen
-        session.state = SessionState.PROCESSING
-
-        # Режим /cover (замена обложки в Library):
-        if session.is_recover:
-            res_note = f" ({chosen.resolution_str})" if chosen.resolution_str else ""
-            status_msg = await ctx.bot.send_message(
-                chat_id=OWNER_ID,
-                text=f"⏳ Скачиваю обложку #{idx + 1} [{chosen.source}]{res_note} и вшиваю в треки…"
-            )
-            loop = asyncio.get_running_loop()
-            res = await loop.run_in_executor(
-                None, lambda: update_album_cover(session.folder, chosen)
-            )
-            session.state = SessionState.DONE
-            final_text = (
-                f"✅ *Обложка успешно обновлена!*\n\n"
-                f"🎵 {session.artist} — {session.album}\n"
-                f"📂 `{session.folder.name}`\n"
-                f"{res}"
-            )
-            await ctx.bot.edit_message_text(
-                chat_id=OWNER_ID,
-                message_id=status_msg.message_id,
-                text=final_text,
-                parse_mode="Markdown",
-            )
-            delete_later(ctx.bot, OWNER_ID, status_msg.message_id, delay=5.0)
-            return
-
-        # Обычный режим (Inbox -> Staging -> Library):
-        status_msg = await ctx.bot.send_message(
-            chat_id=OWNER_ID,
-            text=f"⏳ Выбрана обложка #{idx + 1} [{chosen.source}]\n⚙️ Обрабатываю релиз…"
-        )
-        await _execute_pipeline_and_report(status_msg, ctx, session)
 
 
 async def _execute_pipeline_and_report(status_msg, ctx_or_app, session: AlbumSession) -> None:
@@ -802,11 +723,10 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     cover_info = f"{session.chosen_cover.source}{cover_res}" if session.chosen_cover else "не выбрана"
 
     await update.message.reply_text(
-        f"📂 Папка: `{session.folder.name}`\n"
-        f"🎵 {session.artist} — {session.album}\n"
+        f"📂 Папка: `{escape_tg_md(session.folder.name)}`\n"
+        f"🎵 {escape_tg_md(session.artist)} — {escape_tg_md(session.album)}\n"
         f"📊 Статус: {state_emoji.get(session.state, '❓')}\n"
-        f"🖼️ Обложка: {cover_info}\n"
-        f"🔢 Кандидатов: {len(session.candidates)}",
+        f"🖼️ Обложка: {escape_tg_md(cover_info)}",
         parse_mode="Markdown",
     )
 
@@ -2978,6 +2898,7 @@ async def on_owner_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
             manual_url = update.message.text.strip().split()[0]
 
         if manual_url or manual_file_id:
+            session.web_token = ""
             if session.picker_message_id:
                 try:
                     await ctx.bot.delete_message(chat_id=OWNER_ID, message_id=session.picker_message_id)
@@ -3605,6 +3526,18 @@ async def post_init(app: Application) -> None:
 
     asyncio.create_task(auto_update_checker(app))
     log.info("Фоновая проверка обновлений запущена (интервал %dс)", UPDATE_CHECK_INTERVAL_SECONDS)
+
+    try:
+        webapp_srv = WebAppServer(
+            port=WEBAPP_PORT,
+            bot_token=TOKEN,
+            owner_id=OWNER_ID,
+            on_pick=lambda sid, pick: _handle_webapp_pick(app, sid, pick),
+        )
+        await webapp_srv.start()
+        app.bot_data["_webapp_server"] = webapp_srv
+    except Exception as e:
+        log.error("Не удалось запустить Mini App HTTP-сервер на порту %d: %s", WEBAPP_PORT, e)
 
     try:
         commands = [

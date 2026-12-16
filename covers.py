@@ -832,7 +832,7 @@ def download_cover(url: str, dest: Path) -> Path:
     """
     headers = {
         "User-Agent": _BROWSER_UA,
-        "Accept": "image/*,*/*;q=0.8",
+        "Accept": "image/jpeg,image/png,image/*;q=0.8",
     }
 
     log.info("Скачивание обложки: %s", url)
