@@ -1,9 +1,8 @@
 """Поиск, загрузка и управление текстами песен (.lrc / plain text).
 
 Каскадный водопад поиска:
-  1. LRCLIB (synced) — синхронизированный караоке-текст с таймкодами.
-  2. LRCLIB (plain)  — обычный текст без таймкодов, если караоке не найдено.
-  3. Genius (plain)  — эталонный текст с Genius.com как надёжный универсальный фоллбэк.
+  1. SyncedLyrics (LRCLIB, NetEase, Musixmatch, Megalobiz) — синхронизированный караоке-текст (.lrc) или plain.
+  2. Genius (plain) — эталонный текст с Genius.com как надёжный универсальный фоллбэк.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ class LyricResult:
 
     text: str                # Содержимое (LRC с таймкодами или обычный текст)
     is_synced: bool          # True, если текст синхронизированный (караоке)
-    source: str              # "lrclib" | "genius" | "manual"
+    source: str              # "syncedlyrics" | "genius" | "manual"
     track_title: str = ""
     artist: str = ""
 
@@ -117,207 +116,145 @@ class LyricManager:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
-    LRCLIB_UA = BROWSER_UA
 
-    # ── 1. LRCLIB ─────────────────────────────────────────────────────────────
+    # ── 1. SyncedLyrics (Lrclib, NetEase, Musixmatch, Megalobiz) ──────────────
 
-    def _fetch_lrclib(
-        self,
-        artist: str,
-        title: str,
-        album: str = "",
-        duration: int = 0,
-    ) -> tuple[LyricResult | None, LyricResult | None]:
-        """Ищет текст в LRCLIB через точный и мягкий поиск.
+    def _fetch_syncedlyrics(self, artist: str, title: str) -> LyricResult | None:
+        """Ищет синхронизированный караоке-текст (или plain) через провайдеры библиотеки syncedlyrics."""
+        artist_clean = (artist or "").strip()
+        title_clean = (title or "").strip()
+        if not artist_clean and not title_clean:
+            return None
 
-        Returns:
-            Кортеж (synced_result, plain_result).
-        """
-        headers = {"User-Agent": self.BROWSER_UA}
+        log.info("Поиск текстов [SyncedLyrics]: '%s — %s'", artist_clean, title_clean)
 
-        clean_t = clean_track_title(title)
-        title_feats = extract_featured_artists(title)
-        artist_tokens = [a.strip() for a in re.split(r"[,;&]|\s+(?:feat\.?|ft\.?|x|and)\s+", artist, flags=re.I) if a.strip()]
-        for f_art in title_feats:
-            if not any(f_art.lower() == a.lower() for a in artist_tokens):
-                artist_tokens.append(f_art)
-
-        first_art = artist_tokens[0] if artist_tokens else artist
-
-        log.info("Поиск текстов [LRCLIB]: '%s — %s'", artist, title)
-
-        # Шаг 1: Точный поиск по метаданным (пробуем полный артист и первого артиста)
-        exact_trials = [
-            {"artist_name": artist, "track_name": title, "album_name": album, "duration": duration},
-            {"artist_name": first_art, "track_name": clean_t, "album_name": album},
-        ]
-        if clean_t != title:
-            exact_trials.insert(1, {"artist_name": artist, "track_name": clean_t, "album_name": album})
-        if len(artist_tokens) >= 2:
-            exact_trials.insert(1, {"artist_name": first_art, "track_name": f"{clean_t} (feat. {artist_tokens[1]})", "album_name": album})
-
-        for exact_params in exact_trials:
-            params = {k: v for k, v in exact_params.items() if v}
-            try:
-                r = requests.get(
-                    "https://lrclib.net/api/get",
-                    params=params,
-                    headers=headers,
-                    timeout=6,
-                )
-                if r.status_code == 200:
-                    data = r.json()
-                    synced = clean_lrc_metadata(data.get("syncedLyrics"))
-                    plain = clean_lrc_metadata(data.get("plainLyrics"))
-                    res_synced = (
-                        LyricResult(text=synced, is_synced=True, source="lrclib", track_title=title, artist=artist)
-                        if synced
-                        else None
-                    )
-                    res_plain = (
-                        LyricResult(text=plain, is_synced=False, source="lrclib", track_title=title, artist=artist)
-                        if plain
-                        else None
-                    )
-                    if res_synced or res_plain:
-                        types = []
-                        if res_synced:
-                            types.append("караоке")
-                        if res_plain:
-                            types.append("plain")
-                        log.info("  ✓ LRCLIB: точное совпадение получено (%s)", " + ".join(types))
-                        return res_synced, res_plain
-            except Exception as e:
-                log.debug("LRCLIB exact match error: %s", e)
-
-        # Шаг 2: Мягкий поиск по ключевым словам
+        clean_t = clean_track_title(title_clean)
+        target_norm = re.sub(r"[^\w]", "", clean_t.lower())
         target_base = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", clean_t).strip()
-        expanded_queries = []
-        # Если есть приглашённые артисты — СНАЧАЛА ищем полный состав (с фитами), чтобы не скачать урезанную версию!
-        if len(artist_tokens) >= 2:
-            expanded_queries.append(f"{artist_tokens[0]} {artist_tokens[1]} {clean_t}")
-            expanded_queries.append(f"{artist} {clean_t}")
-            expanded_queries.append(f"{artist_tokens[0]} feat. {artist_tokens[1]} {clean_t}")
-        if first_art:
-            q_first = f"{first_art} {clean_t}"
-            if q_first not in expanded_queries:
-                expanded_queries.append(q_first)
-        if clean_t != title and f"{first_art} {title}" not in expanded_queries:
-            expanded_queries.append(f"{first_art} {title}")
+        target_base_norm = re.sub(r"[^\w]", "", target_base.lower())
+
+        artist_tokens = [
+            a.strip()
+            for a in re.split(r"[,;&]|\s+(?:feat\.?|ft\.?|x|and)\s+", artist_clean, flags=re.I)
+            if a.strip()
+        ]
+        first_art = artist_tokens[0] if artist_tokens else artist_clean
+
+        queries: list[str] = []
+
+        def _add_q(q: str) -> None:
+            q = q.strip()
+            if q and q not in queries:
+                queries.append(q)
+
+        _add_q(f"{artist_clean} {title_clean}")
+        if clean_t and clean_t != title_clean:
+            _add_q(f"{artist_clean} {clean_t}")
         if target_base and target_base != clean_t:
-            if first_art:
-                q_base = f"{first_art} {target_base}"
-                if q_base not in expanded_queries:
-                    expanded_queries.append(q_base)
-            if f"{artist} {target_base}" not in expanded_queries:
-                expanded_queries.append(f"{artist} {target_base}")
-        for tok in artist_tokens:
-            spaced = re.sub(r"\.([A-Za-zА-Яа-я])", r". \1", tok)
-            for t_var in (tok, spaced):
-                q_var = f"{t_var} {clean_t}"
-                if q_var not in expanded_queries:
-                    expanded_queries.append(q_var)
-                if target_base and target_base != clean_t:
-                    q_var_base = f"{t_var} {target_base}"
-                    if q_var_base not in expanded_queries:
-                        expanded_queries.append(q_var_base)
+            _add_q(f"{artist_clean} {target_base}")
+        if first_art and first_art != artist_clean:
+            _add_q(f"{first_art} {clean_t or title_clean}")
+            if target_base and target_base != clean_t:
+                _add_q(f"{first_art} {target_base}")
 
-        best_plain = None
-        for q in expanded_queries:
+        try:
+            from syncedlyrics.providers import Lrclib, Megalobiz, Musixmatch, NetEase
+            from syncedlyrics.utils import Lyrics, TargetType
+        except Exception as e:
+            log.warning("Библиотека syncedlyrics недоступна: %s", e)
+            return None
+
+        providers = [Lrclib(), NetEase(), Musixmatch(), Megalobiz()]
+        for p in providers:
             try:
-                log.info("  Запрос LRCLIB: '%s'", q)
-                r = requests.get(
-                    "https://lrclib.net/api/search",
-                    params={"q": q},
-                    headers=headers,
-                    timeout=8,
+                p.session.headers.update({"User-Agent": self.BROWSER_UA})
+                orig_req = p.session.request
+                p.session.request = lambda method, url, _orig=orig_req, **kw: _orig(
+                    method, url, **{"timeout": (5, 12), **kw}
                 )
-                if r.status_code == 200:
-                    data = r.json()
-                    if isinstance(data, list):
-                        log.info("  LRCLIB: получено записей: %d", len(data))
-                        target_clean = clean_track_title(title).lower()
-                        target_base_clean = clean_track_title(target_base).lower()
+            except Exception:
+                pass
 
-                        cand_synced_list = []
-                        cand_plain_list = []
+        best_plain: LyricResult | None = None
 
-                        for item in data:
-                            api_title = item.get("trackName", "")
-                            api_art = item.get("artistName", "")
-                            api_title_clean = clean_track_title(api_title).lower()
-                            api_base_clean = clean_track_title(re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", api_title)).lower()
+        for q in queries:
+            log.info("  Запрос SyncedLyrics: '%s'", q)
+            lrc_acc = Lyrics()
+            matched_provider = ""
 
-                            # Сверка названий трека
-                            matched_title = (
-                                target_clean == api_title_clean
-                                or (target_base_clean and api_base_clean and target_base_clean == api_base_clean)
-                                or (target_clean in api_title_clean if len(target_clean) >= 4 else False)
-                                or (api_title_clean in target_clean if len(api_title_clean) >= 4 else False)
-                                or SequenceMatcher(None, target_clean, api_title_clean).ratio() >= 0.85
-                                or (
-                                    target_base_clean
-                                    and api_base_clean
-                                    and SequenceMatcher(None, target_base_clean, api_base_clean).ratio() >= 0.85
-                                )
-                            )
-                            if not matched_title:
-                                continue
+            for provider in providers:
+                prov_name = str(provider)
+                try:
+                    cand_lrc = provider.get_lrc(q)
+                except Exception as exc:
+                    log.debug("  SyncedLyrics/%s ошибка для '%s': %s", prov_name, q, exc)
+                    continue
 
-                            synced = clean_lrc_metadata(item.get("syncedLyrics"))
-                            plain = clean_lrc_metadata(item.get("plainLyrics"))
+                if not cand_lrc or (not cand_lrc.synced and not cand_lrc.unsynced):
+                    continue
 
-                            # Оценка наличия фитов в кандидате
-                            has_feat = False
-                            if len(artist_tokens) >= 2:
-                                cand_all = (api_art + " " + api_title).lower()
-                                for f_art in artist_tokens[1:]:
-                                    if f_art.lower() in cand_all:
-                                        has_feat = True
-                                        break
+                raw_check = cand_lrc.synced or cand_lrc.unsynced or ""
+                ti_m = re.search(r"\[ti:\s*(.+?)\]", raw_check, re.I)
+                if ti_m and target_norm:
+                    ti_found = re.sub(r"[^\w]", "", clean_track_title(ti_m.group(1)).lower())
+                    if (
+                        ti_found
+                        and ti_found != target_norm
+                        and (not target_base_norm or ti_found != target_base_norm)
+                        and SequenceMatcher(None, target_norm, ti_found).ratio() < 0.75
+                    ):
+                        log.warning(
+                            "  ⚠️ SyncedLyrics/%s вернул [ti:%s] вместо '%s' — отклонено",
+                            prov_name,
+                            ti_m.group(1),
+                            title_clean,
+                        )
+                        continue
 
-                            if synced:
-                                cand_synced_list.append((has_feat, synced, plain, api_title))
-                            if plain:
-                                cand_plain_list.append((has_feat, plain, api_title))
+                lrc_acc.update(cand_lrc)
+                if lrc_acc.is_preferred(TargetType.PREFER_SYNCED):
+                    matched_provider = prov_name
+                    break
+                if not matched_provider and lrc_acc.is_acceptable(TargetType.PREFER_SYNCED):
+                    matched_provider = prov_name
 
-                        # Если искали трек с фитом, приоритет отдаём кандидатам с фитом
-                        if len(artist_tokens) >= 2:
-                            feat_synced = [c for c in cand_synced_list if c[0]]
-                            if feat_synced:
-                                _, s_txt, p_txt, a_t = feat_synced[0]
-                                log.info("  ✓ LRCLIB: выбрано караоке с фитом для '%s'", a_t)
-                                return (
-                                    LyricResult(text=s_txt, is_synced=True, source="lrclib", track_title=title, artist=artist),
-                                    LyricResult(text=p_txt, is_synced=False, source="lrclib", track_title=title, artist=artist) if p_txt else None,
-                                )
-                            feat_plain = [c for c in cand_plain_list if c[0]]
-                            if feat_plain and not best_plain:
-                                _, p_txt, a_t = feat_plain[0]
-                                log.info("  ✓ LRCLIB: найден текст с фитом для '%s'", a_t)
-                                best_plain = LyricResult(text=p_txt, is_synced=False, source="lrclib", track_title=title, artist=artist)
+            if lrc_acc.is_preferred(TargetType.PREFER_SYNCED):
+                synced_txt = clean_lrc_metadata(lrc_acc.to_str(TargetType.PREFER_SYNCED))
+                if synced_txt and has_timestamps(synced_txt):
+                    log.info(
+                        "  ✓ SyncedLyrics (%s): получено караоке (%d строк)",
+                        matched_provider,
+                        len(synced_txt.splitlines()),
+                    )
+                    return LyricResult(
+                        text=synced_txt,
+                        is_synced=True,
+                        source="syncedlyrics",
+                        track_title=title_clean,
+                        artist=artist_clean,
+                    )
 
-                        if cand_synced_list:
-                            _, s_txt, p_txt, a_t = cand_synced_list[0]
-                            log.info("  ✓ LRCLIB: выбрано караоке для '%s'", a_t)
-                            return (
-                                LyricResult(text=s_txt, is_synced=True, source="lrclib", track_title=title, artist=artist),
-                                LyricResult(text=p_txt, is_synced=False, source="lrclib", track_title=title, artist=artist) if p_txt else None,
-                            )
-                        if cand_plain_list and not best_plain:
-                            _, p_txt, a_t = cand_plain_list[0]
-                            log.info("  ✓ LRCLIB: найден обычный текст для '%s'", a_t)
-                            best_plain = LyricResult(text=p_txt, is_synced=False, source="lrclib", track_title=title, artist=artist)
+            if best_plain is None and lrc_acc.is_acceptable(TargetType.PREFER_SYNCED):
+                plain_txt = clean_lrc_metadata(lrc_acc.to_str(TargetType.PREFER_SYNCED))
+                if plain_txt:
+                    log.info(
+                        "  ✓ SyncedLyrics (%s): найден обычный текст (%d строк)",
+                        matched_provider,
+                        len(plain_txt.splitlines()),
+                    )
+                    best_plain = LyricResult(
+                        text=plain_txt,
+                        is_synced=False,
+                        source="syncedlyrics",
+                        track_title=title_clean,
+                        artist=artist_clean,
+                    )
 
-                        if best_plain:
-                            return None, best_plain
-            except Exception as e:
-                log.debug("LRCLIB search error: %s", e)
+        if best_plain:
+            return best_plain
 
-        if not best_plain:
-            log.info("  LRCLIB: подходящих текстов не найдено")
-
-        return None, None
+        log.info("  SyncedLyrics: подходящих текстов не найдено")
+        return None
 
     # ── 2. Genius ─────────────────────────────────────────────────────────────
 
@@ -565,231 +502,6 @@ class LyricManager:
 
         return None
 
-    # ── 3. LRCMUX (KuGou, Musixmatch, NetEase, YouTube Music) ─────────────────
-
-    def _fetch_lrcmux(
-        self,
-        artist: str,
-        title: str,
-        album: str = "",
-        duration: int = 0,
-    ) -> LyricResult | None:
-        """Ищет синхронизированный текст через мультиплексор lrcmux (KuGou, Musixmatch, NetEase, YTMusic)."""
-        artist_clean = artist.strip()
-        title_clean = title.strip()
-        if not artist_clean or not title_clean:
-            return None
-
-        log.info("Поиск караоке [lrcmux]: '%s — %s'", artist_clean, title_clean)
-
-        clean_t = clean_track_title(title_clean)
-        target_norm = re.sub(r"[^\w]", "", clean_t.lower())
-        target_base = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", clean_t).strip()
-        target_base_norm = re.sub(r"[^\w]", "", target_base.lower())
-
-        queries = [title_clean]
-        if clean_t and clean_t != title_clean:
-            queries.append(clean_t)
-        if target_base and target_base not in queries:
-            queries.append(target_base)
-
-        for q_title in queries:
-            params = {"artist": artist_clean, "title": q_title}
-            if album.strip():
-                params["album"] = album.strip()
-            if duration > 0:
-                params["duration"] = str(duration)
-
-            log.info("  Запрос lrcmux API: '%s — %s'", artist_clean, q_title)
-            try:
-                r = requests.get(
-                    "https://api.lrcmux.dev/get",
-                    params=params,
-                    headers={"User-Agent": self.BROWSER_UA},
-                    timeout=6,
-                )
-                if r.status_code == 200:
-                    data = r.json()
-                    # Валидация заголовка ответа API (если сервис вернул title)
-                    api_title = data.get("title", "")
-                    if api_title:
-                        c_clean = clean_track_title(api_title).lower()
-                        c_norm = re.sub(r"[^\w]", "", c_clean)
-                        if (
-                            c_norm != target_norm
-                            and (not target_base_norm or c_norm != target_base_norm)
-                            and SequenceMatcher(None, target_norm, c_norm).ratio() < 0.7
-                        ):
-                            log.warning("  ⚠️ lrcmux вернул трек '%s' вместо '%s' — отклонено", api_title, title)
-                            continue
-
-                    lines = data.get("lines", [])
-                    if lines:
-                        out = []
-                        has_sync = False
-                        for line in lines:
-                            txt = line.get("text", "").strip()
-                            start_ms = line.get("start")
-                            if start_ms is not None:
-                                has_sync = True
-                                total_sec = max(0.0, start_ms / 1000.0)
-                                m = int(total_sec // 60)
-                                s = total_sec % 60
-                                out.append(f"[{m:02d}:{s:05.2f}] {txt}")
-                            elif txt:
-                                out.append(txt)
-
-                        full_text = clean_lrc_metadata("\n".join(out))
-
-                        # Валидация тегов внутри текста LRC ([ti:...])
-                        ti_m = re.search(r"\[ti:\s*(.+?)\]", full_text, re.I)
-                        if ti_m:
-                            ti_found = re.sub(r"[^\w]", "", clean_track_title(ti_m.group(1)).lower())
-                            if (
-                                ti_found != target_norm
-                                and (not target_base_norm or ti_found != target_base_norm)
-                                and SequenceMatcher(None, target_norm, ti_found).ratio() < 0.7
-                            ):
-                                log.warning("  ⚠️ lrcmux LRC содержит заголовок [ti:%s] вместо '%s' — отклонено", ti_m.group(1), title)
-                                continue
-
-                        if full_text:
-                            log.info("  ✓ lrcmux: получено %d строк (%s)", len(lines), "караоке" if has_sync else "plain")
-                            return LyricResult(
-                                text=full_text,
-                                is_synced=has_sync,
-                                source="lrcmux",
-                                track_title=title,
-                                artist=artist,
-                            )
-                else:
-                    log.info("  lrcmux: ответ HTTP %d (текст не найден)", r.status_code)
-            except Exception as e:
-                log.debug("lrcmux fetch error for '%s — %s': %s", artist, q_title, e)
-
-        log.info("  lrcmux: подходящих текстов не найдено")
-        return None
-
-    # ── 4. SyncedLyrics (NetEase, Megalobiz, Musixmatch) ─────────────────────
-
-    def _fetch_syncedlyrics(self, artist: str, title: str) -> LyricResult | None:
-        """Ищет синхронизированный караоке-текст через провайдеры syncedlyrics с валидацией названия трека."""
-        search_query = f"{artist} {title}".strip()
-        if not search_query:
-            return None
-
-        log.info("Поиск караоке [SyncedLyrics]: '%s — %s'", artist, title)
-
-        clean_t = clean_track_title(title)
-        target_norm = re.sub(r"[^\w]", "", clean_t.lower())
-        target_base = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", clean_t).strip()
-        target_base_norm = re.sub(r"[^\w]", "", target_base.lower())
-
-        target_base_full = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", title).strip()
-        queries = [search_query]
-        if target_base_full and target_base_full != title:
-            base_q = f"{artist} {target_base_full}".strip()
-            if base_q not in queries:
-                queries.append(base_q)
-        if clean_t and clean_t != title:
-            cl_q = f"{artist} {clean_t}".strip()
-            if cl_q not in queries:
-                queries.append(cl_q)
-
-        try:
-            import syncedlyrics
-            import syncedlyrics.utils
-            from syncedlyrics.providers.base import TimeoutSession
-
-            # Увеличиваем таймаут подключения до 5 секунд для надёжной связи с зарубежными базами
-            def _custom_timeout_request(session_self, method, url, **kwargs):
-                kwargs["timeout"] = (5, 12)
-                return super(TimeoutSession, session_self).request(method, url, **kwargs)
-
-            TimeoutSession.request = _custom_timeout_request
-
-            # Перехватываем get_best_match в syncedlyrics, чтобы отсечь треки с другими названиями
-            orig_get_best_match = syncedlyrics.utils.get_best_match
-
-            def _strict_get_best_match(results, search_term, compare_key="name", min_score=65):
-                valid = []
-                for r in results:
-                    c_title = ""
-                    if isinstance(r, dict):
-                        if "track" in r and isinstance(r["track"], dict):
-                            c_title = r["track"].get("track_name", "")
-                        elif "name" in r:
-                            c_title = r.get("name", "")
-                        elif "trackName" in r:
-                            c_title = r.get("trackName", "")
-                        elif "title" in r:
-                            c_title = r.get("title", "")
-                    elif hasattr(r, "get_text"):
-                        c_title = r.get_text()
-
-                    if c_title:
-                        c_clean = clean_track_title(c_title).lower()
-                        c_norm = re.sub(r"[^\w]", "", c_clean)
-                        c_base_norm = re.sub(r"[^\w]", "", re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", c_clean).strip())
-                        matched = (
-                            c_norm == target_norm
-                            or (target_base_norm and c_base_norm == target_base_norm)
-                            or (target_norm in c_norm if len(target_norm) >= 4 else False)
-                            or (c_norm in target_norm if len(c_norm) >= 4 else False)
-                            or SequenceMatcher(None, target_norm, c_norm).ratio() >= 0.75
-                            or (
-                                target_base_norm
-                                and c_base_norm
-                                and SequenceMatcher(None, target_base_norm, c_base_norm).ratio() >= 0.75
-                            )
-                        )
-                        if not matched:
-                            continue
-                    valid.append(r)
-
-                if not valid:
-                    return None
-                return orig_get_best_match(valid, search_term, compare_key=compare_key, min_score=min_score)
-
-            syncedlyrics.utils.get_best_match = _strict_get_best_match
-            try:
-                for q in queries:
-                    log.info("  Запрос SyncedLyrics: '%s'", q)
-                    lrc_text = syncedlyrics.search(q, synced_only=True)
-                    if lrc_text and has_timestamps(lrc_text):
-                        # Проверка [ti:...] в тексте LRC
-                        ti_m = re.search(r"\[ti:\s*(.+?)\]", lrc_text, re.I)
-                        if ti_m:
-                            ti_found = re.sub(r"[^\w]", "", clean_track_title(ti_m.group(1)).lower())
-                            if (
-                                ti_found != target_norm
-                                and (not target_base_norm or ti_found != target_base_norm)
-                                and SequenceMatcher(None, target_norm, ti_found).ratio() < 0.75
-                            ):
-                                log.warning(
-                                    "  ⚠️ SyncedLyrics LRC содержит [ti:%s] вместо '%s' — отклонено",
-                                    ti_m.group(1),
-                                    title,
-                                )
-                                continue
-
-                        cleaned_lrc = clean_lrc_metadata(lrc_text)
-                        log.info("  ✓ SyncedLyrics: получено караоке (%d строк)", len(cleaned_lrc.splitlines()))
-                        return LyricResult(
-                            text=cleaned_lrc,
-                            is_synced=True,
-                            source="syncedlyrics",
-                            track_title=title,
-                            artist=artist,
-                        )
-            finally:
-                syncedlyrics.utils.get_best_match = orig_get_best_match
-        except Exception as e:
-            log.debug("syncedlyrics error for '%s — %s': %s", artist, title, e)
-
-        log.info("  SyncedLyrics: караоке не найдено")
-        return None
-
     # ── Каскадный поиск ───────────────────────────────────────────────────────
 
     def find_lyrics(
@@ -800,55 +512,34 @@ class LyricManager:
         duration: int = 0,
         preferred_source: str | None = None,
     ) -> LyricResult | None:
-        """Выполняет поиск текста по каскаду или по указанному источнику."""
-        # Обогащаем список артистов фитами из названия трека, если они там указаны
+        """Выполняет поиск текста по каскаду (SyncedLyrics -> Genius) или по указанному источнику."""
         title_feats = extract_featured_artists(title)
         if title_feats:
-            current_tokens = [a.strip().lower() for a in re.split(r"[,;&]|\s+(?:feat\.?|ft\.?|x|and)\s+", artist, flags=re.I) if a.strip()]
+            current_tokens = [
+                a.strip().lower()
+                for a in re.split(r"[,;&]|\s+(?:feat\.?|ft\.?|x|and)\s+", artist, flags=re.I)
+                if a.strip()
+            ]
             missing_feats = [f for f in title_feats if f.lower() not in current_tokens]
             if missing_feats:
                 artist = f"{artist}, {', '.join(missing_feats)}"
-        # 1. Точечный поиск по выбранному сервису
-        if preferred_source == "lrclib":
-            synced, plain = self._fetch_lrclib(artist, title, album, duration)
-            return synced or plain
-        if preferred_source == "lrcmux":
-            return self._fetch_lrcmux(artist, title, album, duration)
+
+        # 1. Точечный поиск по выбранному источнику
         if preferred_source == "syncedlyrics":
             return self._fetch_syncedlyrics(artist, title)
         if preferred_source == "genius":
             return self._fetch_genius(artist, title)
 
-        # 2. Автоматический каскад:
-        # Фаза 1: Синхронизированный текст (LRCLIB)
-        lrclib_synced, lrclib_plain = self._fetch_lrclib(artist, title, album, duration)
-        if lrclib_synced:
-            log.info("  ✓ Найдено караоке [LRCLIB]: %s — %s", artist, title)
-            return lrclib_synced
-
-        # Фаза 2: Синхронизированный текст через мультиплексор lrcmux (KuGou, Musixmatch, NetEase, YouTube Music)
-        lrcmux_res = self._fetch_lrcmux(artist, title, album, duration)
-        if lrcmux_res and lrcmux_res.is_synced:
-            log.info("  ✓ Найдено караоке [lrcmux]: %s — %s", artist, title)
-            return lrcmux_res
-
-        # Фаза 3: Синхронизированный текст через мульти-провайдер syncedlyrics
+        # 2. Автоматический каскад: SyncedLyrics -> Genius
         synced_res = self._fetch_syncedlyrics(artist, title)
         if synced_res and synced_res.is_synced:
             log.info("  ✓ Найдено караоке [SyncedLyrics]: %s — %s", artist, title)
             return synced_res
 
-        # Фаза 4: Обычный текст (Plain) — из первого запроса LRCLIB
-        if lrclib_plain:
-            log.info("  ✓ Найден текст [LRCLIB]: %s — %s", artist, title)
-            return lrclib_plain
+        if synced_res and synced_res.text:
+            log.info("  ✓ Найден текст [SyncedLyrics]: %s — %s", artist, title)
+            return synced_res
 
-        # Фаза 5: Обычный текст из lrcmux (если не было синхронизации)
-        if lrcmux_res and lrcmux_res.text:
-            log.info("  ✓ Найден текст [lrcmux]: %s — %s", artist, title)
-            return lrcmux_res
-
-        # Фаза 6: Эталонный plain-текст с Genius
         genius_plain = self._fetch_genius(artist, title)
         if genius_plain:
             log.info("  ✓ Найден текст [Genius]: %s — %s", artist, title)
@@ -931,8 +622,6 @@ class LyricManager:
                 except Exception:
                     pass
                 source_labels = {
-                    "lrclib": "LRCLIB",
-                    "lrcmux": "LRCMUX",
                     "syncedlyrics": "SyncedLyrics",
                     "genius": "Genius",
                     "manual": "Вручную",

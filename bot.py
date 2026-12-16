@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -147,6 +148,33 @@ def escape_tg_md(text: str) -> str:
     for char in ("*", "_", "`", "["):
         text = text.replace(char, f"\\{char}")
     return text
+
+
+def _clean_track_display_title(track_path: Path) -> str:
+    """Возвращает чистое название трека без ведущего номера ('01. ') и без расширения '.flac'."""
+    title = ""
+    track_num = ""
+    try:
+        audio = FLAC(str(track_path))
+        title = (audio.get("title", [""])[0] or "").strip()
+        track_num = (audio.get("tracknumber", [""])[0] or "").split("/")[0].strip()
+    except Exception:
+        pass
+
+    if not title:
+        title = re.sub(r"^\d+[\s.\-_]+", "", track_path.stem).strip() or track_path.stem
+    elif track_num and track_num.isdigit():
+        for prefix in (
+            f"{track_num}. ",
+            f"{track_num.zfill(2)}. ",
+            f"{track_num} - ",
+            f"{track_num.zfill(2)} - ",
+        ):
+            if title.startswith(prefix) and len(title) > len(prefix):
+                title = title[len(prefix):].strip()
+                break
+
+    return title
 
 INBOX: Path = Path(os.environ.get("NAVISAN_INBOX", "/inbox"))
 STAGING: Path = Path(os.environ.get("NAVISAN_STAGING", "/staging"))
@@ -1286,7 +1314,8 @@ def _render_album_lyrics_tracklist(
             icon = "❌"
             n_missing += 1
 
-        lines.append(f"{i + 1}. {icon} `{flac.name}`")
+        track_title = escape_tg_md(_clean_track_display_title(flac))
+        lines.append(f"{i + 1}. {icon} `{track_title}`")
         buttons.append(InlineKeyboardButton(str(i + 1), callback_data=f"lyrics:tr:{i}"))
 
     lines.append(f"\n📊 Статус: 🎤 {n_synced} | 📄 {n_plain} | ❌ {n_missing}")
@@ -1323,15 +1352,13 @@ def _render_track_lyrics_card(
     try:
         audio = FLAC(str(track_path))
         artist = audio.get("artist", audio.get("albumartist", [""]))[0]
-        title = audio.get("title", [""])[0]
         rg_val = audio.get("replaygain_track_gain", [""])[0]
         if rg_val:
             rg_str = f" | 🔊 `{rg_val}`"
     except Exception:
-        artist, title = "", ""
+        artist = ""
 
-    if not title:
-        title = track_path.stem
+    title = _clean_track_display_title(track_path)
 
     lrc_path = track_path.with_suffix(".lrc")
     text_content = ""
@@ -1367,12 +1394,8 @@ def _render_track_lyrics_card(
 
     keyboard = [
         [
-            InlineKeyboardButton("🔍 LRCLIB", callback_data=f"lyrics:src:lrclib:{track_idx}"),
-            InlineKeyboardButton("🔍 LRCMUX", callback_data=f"lyrics:src:lrcmux:{track_idx}"),
-            InlineKeyboardButton("🔍 Genius", callback_data=f"lyrics:src:genius:{track_idx}"),
-        ],
-        [
-            InlineKeyboardButton("🔍 SyncedLyrics", callback_data=f"lyrics:src:syncedlyrics:{track_idx}"),
+            InlineKeyboardButton("🎤 SyncedLyrics", callback_data=f"lyrics:src:syncedlyrics:{track_idx}"),
+            InlineKeyboardButton("📄 Genius", callback_data=f"lyrics:src:genius:{track_idx}"),
         ],
         action_row,
         bottom_row,
@@ -1666,18 +1689,14 @@ def _render_track_artist_card(
     """Формирует карточку трека со списком артистов и кнопками управления."""
     try:
         audio = FLAC(str(track_path))
-        track_num = audio.get("tracknumber", [""])[0].split("/")[0]
-        title = audio.get("title", [track_path.stem])[0]
         artists = audio.get("artist", [])
     except Exception:
-        track_num = ""
-        title = track_path.stem
         artists = []
 
-    display_title = f"{track_num}. {title}" if track_num else title
+    display_title = _clean_track_display_title(track_path)
     lines = [
-        f"🎵 *Трек:* `{display_title}`",
-        f"📂 `{track_path.name}`\n",
+        f"🎵 *Трек:* `{escape_tg_md(display_title)}`",
+        f"📂 `{escape_tg_md(track_path.name)}`\n",
         "👤 *Текущие артисты в теге ARTIST:*",
     ]
 
@@ -2586,7 +2605,7 @@ async def on_lyrics_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         except Exception:
             artist, title, album, duration = "", track_path.stem, "", 0
 
-        source_names = {"lrclib": "LRCLIB", "lrcmux": "LRCMUX", "syncedlyrics": "SyncedLyrics", "genius": "Genius"}
+        source_names = {"syncedlyrics": "SyncedLyrics", "genius": "Genius"}
         src_name = source_names.get(source, source)
 
         lm = LyricManager()
@@ -2653,7 +2672,7 @@ async def on_lyrics_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
                 txt = (
                     f"⏳ *Поиск недостающих текстов: {cur}/{tot} ({pct}%)*\n\n"
                     f"🎵 Трек: `{tr_name}`\n"
-                    f"_Поиск в LRCLIB, LRCMUX, SyncedLyrics, Genius..._"
+                    f"_Поиск в SyncedLyrics и Genius..._"
                 )
                 kb = [[InlineKeyboardButton("⏹️ Остановить", callback_data="lyrics:stop_batch")]]
                 try:
@@ -2759,7 +2778,7 @@ async def on_lyrics_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
                     f"🎵 Трек: *{artist_title}*\n"
                     f"💿 Альбом: `{alb}`\n"
                     f"✨ Найдено: *{found}* | ⚠️ Не найдено: *{not_found}*\n\n"
-                    f"_Поиск в LRCLIB, LRCMUX, SyncedLyrics, Genius..._"
+                    f"_Поиск в SyncedLyrics и Genius..._"
                 )
                 kb = [[InlineKeyboardButton("⏹️ Остановить", callback_data="lyrics:libmiss:stop")]]
                 try:

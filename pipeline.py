@@ -856,8 +856,22 @@ def get_album_artists_info(folder: Path) -> dict:
             if not album_title:
                 album_title = audio.get("album", [""])[0]
 
-            track_num = audio.get("tracknumber", [""])[0].split("/")[0]
-            title = audio.get("title", [f.stem])[0]
+            track_num = (audio.get("tracknumber", [""])[0] or "").split("/")[0].strip()
+            raw_title = (audio.get("title", [""])[0] or "").strip()
+            if not raw_title:
+                title = re.sub(r"^\d+[\s.\-_]+", "", f.stem).strip() or f.stem
+            else:
+                title = raw_title
+                if track_num and track_num.isdigit():
+                    for prefix in (
+                        f"{track_num}. ",
+                        f"{track_num.zfill(2)}. ",
+                        f"{track_num} - ",
+                        f"{track_num.zfill(2)} - ",
+                    ):
+                        if title.startswith(prefix) and len(title) > len(prefix):
+                            title = title[len(prefix):].strip()
+                            break
             artists = audio.get("artist", [])
 
             tracks_info.append({
@@ -1730,7 +1744,7 @@ def upgrade_album(
         try:
             new_flac = renamer.rename_file(str(flac))
             res_status = lyricist.process_file(new_flac, overwrite=force_lyrics, smart_upgrade=True)
-            if any(k in res_status for k in ("Синхронизированный", "Обычный текст", "LRCLIB", "SyncedLyrics", "Genius", "Обновлено")):
+            if any(k in res_status for k in ("Синхронизированный", "Обычный текст", "SyncedLyrics", "Genius", "Обновлено")):
                 if "Уже есть" not in res_status and "Сохранено" not in res_status:
                     lyrics_added += 1
         except Exception as e:
